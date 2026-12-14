@@ -17,6 +17,8 @@ export interface VlmDecision {
   action: VlmAction;
   /** 只有 click / scroll_down 才有：已经换算成"1280x800 页面像素坐标"的落点 */
   point?: { x: number; y: number };
+  /** 多目标点击（多选题一次勾多个选项等）：box 写成"数组的数组"时，换算出的多个落点 */
+  points?: { x: number; y: number }[];
   /** 模型给的一句话说明，用来打日志 */
   reason: string;
 }
@@ -47,6 +49,8 @@ const SYSTEM_PROMPT = `你是一个网页操作助手，正在帮用户操作"�
 【坐标规则】
 - box 使用 0~1000 的归一化坐标：截图左上角是 (0,0)，右下角是 (1000,1000)。
   例：元素位于截图水平 40%、垂直 50% 的位置，则 x ≈ 400，y ≈ 500。
+- 需要一次点击多个目标时（如多选题一次勾选所有正确选项、或一次点完多个确认按钮），
+  box 写成"数组的数组"，每个子数组框住一个目标：[[x1,y1,x2,y2],[x3,y3,x4,y4],...]
 - wait / course_done / exam_done / login_expired 时 box 填 [0,0,0,0]。
 - 没把握时返回 wait：宁可不动，也不要乱点。`;
 
@@ -102,7 +106,7 @@ export async function askVlm(
 /** 发一次 HTTP 请求（30 秒超时），并把响应解析成决策。url 是编译期字面量，无需运行时校验 */
 async function requestOnce(url: string, apiKey: string, body: string): Promise<VlmDecision> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30_000); // 30 秒没响应就放弃
+  const timer = setTimeout(() => controller.abort(), 45_000); // 45 秒没响应才放弃（30 秒时慢请求会被误杀，白白多等一轮重试）
   try {
     const res = await fetch(url, {
       method: 'POST',
@@ -168,8 +172,14 @@ export function parseDecision(text: string): VlmDecision {
     .toLowerCase();
   const action = ACTIONS.find(a => a === actionField) ?? ACTIONS.find(a => text.toLowerCase().includes(a)) ?? 'wait';
 
-  // 坐标框：JSON 里的 box 合法就直接用；否则按规则逐个正则尝试
+  // 坐标框：JSON 里的 box 合法就直接用；否则按规则逐个正则尝试。
+  // 多目标 box（"数组的数组"，如多选题一轮勾多个选项）先单独取出，避免被单框兜底正则覆盖
+  let multiBox: unknown[] | undefined;
   let box: unknown = json.box;
+  if (Array.isArray(box) && box.length > 0 && (box as unknown[]).every(isValidBox)) {
+    multiBox = box as unknown[];
+    box = undefined;
+  }
   if (!isValidBox(box)) {
     box = undefined;
     for (const pattern of BOX_PATTERNS) {
@@ -191,6 +201,13 @@ export function parseDecision(text: string): VlmDecision {
     return { action, point, reason };
   }
   if (action === 'click') {
+    // 多目标点击：每个子框换算成一个落点，交给 performAction 依次点击
+    if (multiBox && multiBox.length > 0) {
+      const points = multiBox.map(item => toPoint(item as number[])).filter(p => p.x > 5 || p.y > 5);
+      if (points.length > 0) {
+        return { action, points, reason };
+      }
+    }
     // click 没给出合法坐标（比如 [0,0,0,0]）→ 降级成 wait，本轮什么都不点
     if (isValidBox(box) && box.some(n => n > 0)) {
       return { action, point: toPoint(box), reason };

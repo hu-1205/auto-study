@@ -129,7 +129,7 @@ describe('exam helpers', () => {
     assert.match(auto, /绝不能空着/);
     assert.match(auto, /交卷/);
     assert.match(auto, /3\/50/);
-    assert.match(auto, /每轮只点一个/);
+    assert.match(auto, /一轮全部勾完/);
     // 清障规则：浮层先关、说明页先点开始考试
     assert.match(auto, /关闭按钮/);
     assert.match(auto, /开始考试 \/ 开始测试 \/ 继续学习/);

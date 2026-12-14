@@ -180,45 +180,56 @@ export async function performAction(
   decision: VlmDecision,
   pacing: { minMs?: number; maxMs?: number } = {},
 ): Promise<void> {
-  if (!decision.point) return; // 理论上不会发生：没有坐标的 click 已经被解析器降级成了 wait
-  const { x, y } = decision.point;
+  // 多目标点击（多选题一次勾选多个选项等）：依次逐个点；单目标走 point
+  const targets =
+    decision.points && decision.points.length > 0
+      ? decision.points
+      : decision.point
+        ? [decision.point]
+        : [];
+  if (targets.length === 0) return; // 理论上不会发生：没有坐标的 click 已经被解析器降级成了 wait
 
   const minMs = pacing.minMs ?? 1000;
   const maxMs = pacing.maxMs ?? 2500;
   // randomInt 要求 min < max，相同时退化为固定延迟
   await sleep(maxMs > minMs ? randomInt(minMs, maxMs) : minMs); // 点击前随机延迟，别像机器人一样瞬间连点
-  if (!isHeadless()) {
-    // 有头模式下画一个红点（800ms 后自动消失），方便肉眼核对 AI 点得准不准
-    await page
-      .evaluate(
-        ({ x, y }) => {
-          const dot = document.createElement('div');
-          Object.assign(dot.style, {
-            position: 'fixed',
-            left: `${x - 7}px`,
-            top: `${y - 7}px`,
-            width: '14px',
-            height: '14px',
-            borderRadius: '50%',
-            background: 'red',
-            border: '2px solid white',
-            zIndex: '2147483647',
-            pointerEvents: 'none', // 红点不能拦截鼠标事件，否则会挡住真正的点击
-          });
-          document.documentElement.appendChild(dot);
-          setTimeout(() => dot.remove(), 800);
-        },
-        { x, y },
-      )
-      .catch(() => {});
-  }
 
-  await page.mouse.move(x, y); // 先把鼠标移过去：需要悬停才显示的播放器控制条会在这时出现
-  await sleep(300);
-  if (decision.action === 'scroll_down') {
-    // 先 move 到目标区域再滚轮：滚的才是指针底下的目录栏，而不是整个页面
-    await page.mouse.wheel(0, 400);
-  } else {
-    await page.mouse.click(x, y);
+  for (const [index, { x, y }] of targets.entries()) {
+    if (!isHeadless()) {
+      // 有头模式下画一个红点（800ms 后自动消失），方便肉眼核对 AI 点得准不准
+      await page
+        .evaluate(
+          ({ x, y }) => {
+            const dot = document.createElement('div');
+            Object.assign(dot.style, {
+              position: 'fixed',
+              left: `${x - 7}px`,
+              top: `${y - 7}px`,
+              width: '14px',
+              height: '14px',
+              borderRadius: '50%',
+              background: 'red',
+              border: '2px solid white',
+              zIndex: '2147483647',
+              pointerEvents: 'none', // 红点不能拦截鼠标事件，否则会挡住真正的点击
+            });
+            document.documentElement.appendChild(dot);
+            setTimeout(() => dot.remove(), 800);
+          },
+          { x, y },
+        )
+        .catch(() => {});
+    }
+
+    await page.mouse.move(x, y); // 先把鼠标移过去：需要悬停才显示的播放器控制条会在这时出现
+    await sleep(300);
+    if (decision.action === 'scroll_down') {
+      // 先 move 到目标区域再滚轮：滚的才是指针底下的目录栏，而不是整个页面
+      await page.mouse.wheel(0, 400);
+    } else {
+      await page.mouse.click(x, y);
+    }
+    // 多目标时目标之间稍作停顿再点下一个（单目标时无影响）
+    if (index < targets.length - 1) await sleep(350);
   }
 }

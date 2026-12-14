@@ -260,7 +260,7 @@ export function buildExamAnswerPrompt(autoSubmit: boolean, progress: ExamProgres
 1. 屏幕上有题目和选项（单选 / 多选 / 判断）：
    - 认真读题，用你的医学知识选出正确答案；不确定也必须选一个最可能的，绝不能空着
    - 正确选项还没被选中（没有高亮/对勾）→ click 该选项（点选项的整行文字区域）
-   - 多选题：每轮只点一个"还没选中"的正确选项，其余下一轮再点；已选中的不要重复点
+   - 多选题：把所有正确选项的 box 写成"数组的数组"一次输出，一轮全部勾完（这样最快）；只有个别选项没把握时才先勾有把握的
    - 单选/判断题：想要的选项已选中 → click "下一题 / 继续 / 保存并继续"（单页整卷的考试跳过本条走规则 3）
 2. 是题目列表 / 答题卡（显示所有题号）→ click 题号最靠前的"未作答"题目
 ${submitRule}
@@ -268,6 +268,7 @@ ${submitRule}
 6. 页面提示"不可重做 / 次数已用完 / 已交卷无法修改" → 返回 exam_done，reason 写明提示文案
 7. 页面要求重新登录 → 返回 login_expired
 8. 滚动后才能看到更多题目或按钮 → 返回 scroll_down（box 框住题目区域）
+【提速】DOM 答题统计已显示"已全部作答"时，直接走规则 3 交卷，不要再反复滚动复查；已答=总题数说明每道题都动过了。
 【禁止】不要点"退出 / 返回 / 放弃 / 取消考试"；不要改动已经选中的选项；不要调整浏览器设置。
 【输出格式】照常输出 JSON 决策。`;
 }
@@ -277,7 +278,7 @@ ${submitRule}
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 /** 答题/考试相关的点击节奏：比刷课更慢，更接近真人 */
-const EXAM_PACING = { minMs: 2000, maxMs: 5000 };
+const EXAM_PACING = { minMs: 800, maxMs: 1800 };
 
 /** 答题阶段的同屏止损阈值（与刷课主循环的 MAX_SAME_SCREEN_STREAK 同一取值） */
 const EXAM_SAME_SCREEN_LIMIT = MAX_SAME_SCREEN_STREAK;
@@ -721,7 +722,7 @@ async function attemptExam(
         break;
       case 'scroll_down':
         await performAction(page, decision, EXAM_PACING);
-        await sleep(2_000); // 给页面切换/选项高亮一点时间
+        await sleep(1_200); // 给页面切换/选项高亮一点时间
         break;
       case 'click': {
         // 提交保护：答题统计未达"全部作答"却要点"交卷/提交"时拦截——
@@ -739,7 +740,7 @@ async function attemptExam(
           break;
         }
         await performAction(page, decision, EXAM_PACING);
-        await sleep(2_000); // 给页面切换/选项高亮一点时间
+        await sleep(1_200); // 给页面切换/选项高亮一点时间
         break;
       }
       case 'course_done':

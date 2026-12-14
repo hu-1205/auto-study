@@ -53,4 +53,23 @@ describe('parseDecision', () => {
     assert.equal(d.action, 'wait');
     assert.equal(d.point, undefined);
   });
+
+  it('parses multi-target box (array of arrays) into multiple points', () => {
+    // 多选题一轮勾多个选项：box 写成数组的数组
+    const d = parseDecision(
+      '{"action":"click","box":[[100,200,200,240],[300,400,400,440],[500,600,600,640]],"reason":"勾选ABD三个选项"}',
+    );
+    assert.equal(d.action, 'click');
+    assert.equal(d.points?.length, 3);
+    // 每个子框按 0~1000 归一化换算成 1280x800 像素中心点
+    assert.deepEqual(d.points?.[0], { x: 192, y: 176 });
+    assert.deepEqual(d.points?.[2], { x: 704, y: 496 });
+    assert.equal(d.point, undefined);
+  });
+
+  it('keeps treating flat box as single point (not multi-target)', () => {
+    const d = parseDecision('{"action":"click","box":[400,500,600,500],"reason":"单选A"}');
+    assert.equal(d.points, undefined);
+    assert.deepEqual(d.point, { x: 640, y: 400 });
+  });
 });
