@@ -689,7 +689,15 @@ async function attemptExam(
         throw new LoginExpiredError('考试作答时检测到登录态已失效');
       case 'exam_done': {
         const reason = decision.reason;
-        const domScore = await readScoreFromPage(page);
+        let domScore = await readScoreFromPage(page);
+        if (domScore === null) {
+          // 交卷成功提示在考试标签页里，而成绩（最高/本次）显示在课程页的说明区——
+          // 收掉考试标签页、回到课程页再读一次（实跑踩过的坑：盯着考试页永远读不到分）
+          await tracker.closeExceptFirst();
+          await sleep(1_500);
+          page = tracker.get();
+          domScore = await readScoreFromPage(page);
+        }
         const score = domScore ?? parseScore(reason);
         // 手动交卷模式：读不到分数 = 还没真正交卷（可能停在交卷确认框 / 答完待检查），
         // 一律按"等人工"收场——不重试、不代交，防止误消耗平台允许的作答次数
