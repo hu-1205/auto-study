@@ -201,7 +201,7 @@ export function buildExamNavPrompt(ordinal = 0, redoHint = false): string {
 - 目录一般在页面右侧。已完成的节点通常带绿色对勾或显示分数，未完成的带时钟/灰色图标
 - click 第一个"还没完成"（没有绿色对勾）的自测节点${redoRule}
 - 如果所有自测节点都已完成（都有绿色对勾/分数）→ 返回 exam_done，reason 写"全部自测已完成"
-- 已进入测试说明页（显示 开放时间/作答时长/通过分数/题目构成 等）或答题页 → 不要再点目录，click 页面上的"开始考试 / 开始测试 / 继续学习"按钮进入做题
+- 已打开测试说明页（显示 开放时间/作答时长/通过分数/题目构成 等）时必须先核对目标：右侧目录里呈高亮/选中状态的自测节点，如果不是"从上往下第 ${ordinal + 1} 个还没完成的自测" → click 目录里正确的那个自测节点，把页面切换过去；确认高亮的就是目标 → click 页面上的"开始考试 / 开始测试 / 继续测试"进入做题
 - 目录里找不到自测节点：目录能继续滚动 → 返回 scroll_down（box 框住目录区域）；目录全部看完了仍没有 → 返回 exam_done，reason 写"未找到自测节点"
 - 出现提示弹窗（如"请先完成视频学习""无权参加"等）→ 返回 exam_done，reason 里写明弹窗文案
 - 跳过视频小节和调查问卷，不要点它们
@@ -440,11 +440,20 @@ async function enterExam(
   opts: { ordinal: number; redoHint: boolean },
 ): Promise<EnterExamResult> {
   let page = tracker.get();
-  await tryClickExamNode(page, opts.redoHint ? 0 : opts.ordinal);
+  // 进课程页平台会自动打开"上次离开位置"的说明页（可能是任意讲次的自测），
+  // 必须先关浮层、再显式点目标序号的自测节点，否则会从错序的自测开始做
+  await dismissFloatingOverlay(page);
+  await sleep(1_000);
+  page = tracker.get();
+  await tryClickExamNode(page, opts.ordinal);
   await sleep(2_500);
   page = tracker.get();
+  await dismissFloatingOverlay(page);
+  await sleep(800);
+  page = tracker.get();
 
-  if (!opts.redoHint && (await looksLikeExamPage(page))) return { kind: 'entered' };
+  // 注意：这里不做"看到考试页就进入"的短路判断——预打开的说明页可能不是目标自测。
+  // 是否已对准目标，交给下面的 VLM 核对轮（核对目录高亮节点）来决定。
 
   // VLM 导航循环（exam_nav 模式，不开思考模式——只是找入口，不需要解题）
   let streak = 0;

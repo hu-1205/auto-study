@@ -122,6 +122,9 @@ describe('exam helpers', () => {
     assert.match(prompt, /先清障/);
     assert.match(prompt, /关闭按钮/);
     assert.match(prompt, /开放时间|开始考试/);
+    // 目录高亮核对：预打开的说明页可能不是目标自测，必须核对后再进
+    assert.match(prompt, /高亮/);
+    assert.match(prompt, /核对目标/);
   });
 
   it('builds nav prompt with ordinal targeting and redo hint', () => {
