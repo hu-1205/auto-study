@@ -1,0 +1,16 @@
+{
+  // TypeScript 编译配置。类比：Maven 里给编译器插件传的参数。
+  "compilerOptions": {
+    "target": "ES2022",                       // 编译成哪一代 JS 语法（Node 22+ 全都支持）
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],  // 可用的类型定义：ES = Node 侧语法；DOM = 浏览器侧的 document / video 等
+    "module": "NodeNext",                     // 按 Node 的真实规则解析 import
+    "moduleResolution": "NodeNext",
+    "strict": true,                           // 打开全部严格类型检查
+    "noEmit": true,                           // 只检查、不产出 js 文件；真正运行靠 tsx 现场转译
+    "allowImportingTsExtensions": true,       // 允许 import 时写 ./xxx.ts 后缀
+    "esModuleInterop": true,                  // 兼容 CommonJS 包的默认导入写法
+    "skipLibCheck": true,                     // 不检查 node_modules 里第三方包的 .d.ts，加快速度
+    "types": ["node"]                         // 引入 Node 自带 API 的类型定义（process、fs 等），来自 @types/node
+  },
+  "include": ["src"]                          // 只检查 src 目录
+}

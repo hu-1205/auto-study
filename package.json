@@ -1,0 +1,24 @@
+{
+  "name": "auto-study",
+  "version": "1.0.0",
+  "private": true,
+  "description": "网梯(webtrn)在线课程自动挂机：0 成本盯视频进度，只在卡住/切集时调用 GLM 视觉模型",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "login": "tsx src/login.ts",
+    "start": "tsx src/run.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "playwright": "^1.66.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}
