@@ -11,7 +11,8 @@
 
 - **自动发现未完成课程**：无需手工复制链接，`courses.txt` 留空（或开启 `AUTO_DISCOVER=true`）时自动访问「学习中心 → 我的课程 → 未完成」并翻页提取待看课程；也支持 `npm run discover` 单独预览待看列表。
 - **详情页 0 Token 自动进播放页**：进入课程详情页后优先通过 DOM 精准点击「继续学习 / 开始学习 / 进入学习」，并自动跟随新打开的播放标签页。
-- **断点续刷与待自测汇总**：每门课视频全部看完后自动记入 `data/done.txt` 避免重复播放，同时汇总写入 `data/pending-quiz.txt`（并在终端打印清单），方便你集中完成「自测：测试」与调查问卷。
+- **断点续刷**：每门课视频全部看完后自动记入 `data/done.txt` 避免重复播放。
+- **自动考试（「自测：测试」）**：视频看完后自动逐个完成课程目录里的「自测：测试」——一门课每个讲次后面各挂一个自测（左侧「测试」图标的红色角标就是待测个数），脚本会循环"进目录 → 点第一个未完成的自测 → AI 逐题作答（思考模式）→ 自动交卷 → 读分数"，全部做完才收尾。单个自测分数低于及格线（`EXAM_PASS_SCORE`）且还有作答次数（`EXAM_MAX_ATTEMPTS`）时自动重做；`EXAM_AUTO_SUBMIT=false` 可改为答完即停等人工交卷。结果记入 `data/exam-done.txt`，并从 `data/pending-quiz.txt` 移除；历史积压可随时用 `npm run exam` 单独补考。
 - **精准换集检测**：同时基于 `<video>` 的 `currentSrc` 变化与播放进度回退检测小节切换，避免极短视频或断点续播场景漏重置倍速状态。
 - **新标签页自动跟随**：监听 `context.on('page')`，点击“进入学习”以新标签页打开课程播放页时自动切换监控目标；当前标签页关闭时自动回退到剩余打开页面。
 - **两级防误熔断**：
@@ -66,7 +67,7 @@ npm run login
 
 - **方式 B（手动指定课程）**：将指定课程的详情页或播放页 URL 逐行填入 `courses.txt`（支持 `#` 注释与空行），然后运行 `npm start`。
 
-所有课程的视频播放完成后，终端会输出并同步保存一份待自测清单 `data/pending-quiz.txt`，由你本人集中完成「自测：测试」与调查问卷即可。
+所有课程的视频播放完成后，脚本会自动进入「自测：测试」逐个作答并交卷（低分自动重做），结果写入 `data/exam-done.txt`；如配置 `EXAM_AUTO_SUBMIT=false`，则答完停下等你在浏览器里检查交卷。调查问卷仍需本人完成。历史积压的待考课程可用 `npm run exam` 单独处理。
 
 ---
 
@@ -81,6 +82,9 @@ npm run login
 | `LOGIN_URL` | 否 | `https://bjmu-kfkc.webtrn.cn/` | `npm run login` 打开的登录页地址 |
 | `CENTER_URL` | 否 | 同 `LOGIN_URL` | 自动发现课程时的学习中心入口地址 |
 | `AUTO_DISCOVER` | 否 | `false` | `true` 强制自动扫描“我的课程 → 未完成”；`false` 时若 `courses.txt` 为空也会自动扫描 |
+| `EXAM_AUTO_SUBMIT` | 否 | `true` | 自测交卷方式：`true` 答完自动交卷；`false` 答完停下等人工检查交卷（首跑建议） |
+| `EXAM_PASS_SCORE` | 否 | `60` | 自测及格线，低于该分数且还有作答次数时自动重做；`0` = 不重做 |
+| `EXAM_MAX_ATTEMPTS` | 否 | `2` | 单个自测最多作答次数（含首次），1~5；注意平台本身也可能限制考试次数 |
 | `LOG_LEVEL` | 否 | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
 | `LOG_FORMAT` | 否 | `pretty` | 终端日志格式：`pretty`（人类可读）或 `json`（结构化单行 JSON） |
 | `LOG_FILE` | 否 | `data/run.jsonl` | 结构化 JSONL 日志落盘路径，设为 `false` 可关闭文件日志 |
@@ -98,11 +102,14 @@ auto-study/
 │   ├── logger.ts       # 零依赖结构化日志（pretty/json、文件落盘、敏感字段脱敏）
 │   ├── login.ts        # Chrome 启动封装、防切屏脚本注入与登录态采集
 │   ├── vlm.ts          # 智谱视觉模型客户端与多层兜底坐标解析器
+│   ├── discover.ts     # 自动发现“我的课程 → 未完成”（翻页、DOM 精准点击）
+│   ├── exam.ts         # 自动考试：逐个完成各讲次的「自测：测试」（答题/交卷/低分重做）
 │   └── run.ts          # 主状态机循环、视频探测、新标签页跟随与两级熔断
 ├── test/
 │   ├── config.test.ts  # 配置校验单元测试
 │   ├── logger.test.ts  # 日志格式、级别过滤与脱敏测试
 │   ├── vlm.test.ts     # 视觉模型输出与坐标防呆解析测试
+│   ├── exam.test.ts    # 考试纯函数（分数解析、清单合并、提示词）测试
 │   └── run.test.ts     # 状态机辅助函数（切集、完播、熔断阈值、指纹）测试
 ├── courses.txt         # 待刷课程 URL 列表
 ├── .env.example        # 环境变量模板

@@ -327,13 +327,23 @@ async function runCourse(context: BrowserContext, url: string): Promise<'done' |
   // 监听新标签页弹出（例如点击"进入学习"以 target="_blank" 打开课程播放页），自动跟随切换
   const onNewPage = (newPage: Page) => {
     openedPages.add(newPage);
-    activePage = newPage;
-    void newPage
-      .waitForLoadState('domcontentloaded', { timeout: 30_000 })
-      .catch(() => {});
-    logger.info('page_switched', '检测到新标签页打开，已自动切换监控目标', {
-      url: newPage.url(),
-    });
+    void (async () => {
+      await newPage.waitForLoadState('domcontentloaded', { timeout: 30_000 }).catch(() => {});
+      const targetUrl = newPage.url();
+      // 如果误点或手动打开了考试子系统（bjmu-exam / /student/exam/），不要把视频监控切过去，直接关掉
+      if (/bjmu-exam|\/student\/exam\//i.test(targetUrl)) {
+        logger.warn('exam_tab_ignored', '检测到打开了考试标签页，自动关闭并留在原视频学习页', {
+          url: targetUrl,
+        });
+        openedPages.delete(newPage);
+        await newPage.close().catch(() => {});
+        return;
+      }
+      activePage = newPage;
+      logger.info('page_switched', '检测到新标签页打开，已自动切换监控目标', {
+        url: targetUrl,
+      });
+    })();
   };
   context.on('page', onNewPage);
 

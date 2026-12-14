@@ -67,12 +67,13 @@ describe('exam helpers', () => {
     assert.equal(again.removed, false);
   });
 
-  it('formats exam-done line with score, attempts and date', () => {
-    const line = formatExamDoneLine({ title: ' 课A ', url: 'https://a.com/x' }, 88, 2);
-    assert.match(line, /^课A \| https:\/\/a\.com\/x \| score=88 \| attempts=2 \| \d{4}-\d{2}-\d{2}$/);
+  it('formats exam-done line with scores, attempts and date', () => {
+    // 一门课多个自测：分数按顺序用逗号列出，读不到的记 NA
+    const line = formatExamDoneLine({ title: ' 课A ', url: 'https://a.com/x' }, [88, 92, null], 4);
+    assert.match(line, /^课A \| https:\/\/a\.com\/x \| scores=88,92,NA \| attempts=4 \| \d{4}-\d{2}-\d{2}$/);
 
-    const noScore = formatExamDoneLine({ title: '', url: 'https://b.com/y' }, null, 0, 'no-exam');
-    assert.match(noScore, /^未命名课程 \| https:\/\/b\.com\/y \| score=NA \| attempts=0 \| no-exam \| \d{4}-\d{2}-\d{2}$/);
+    const noScore = formatExamDoneLine({ title: '', url: 'https://b.com/y' }, [], 0, 'no-exam');
+    assert.match(noScore, /^未命名课程 \| https:\/\/b\.com\/y \| scores=NA \| attempts=0 \| no-exam \| \d{4}-\d{2}-\d{2}$/);
   });
 
   it('merges fresh courses with pending backlog, fresh first and deduped', () => {
@@ -108,8 +109,20 @@ describe('exam helpers', () => {
   it('builds nav prompt describing exam entry rules', () => {
     const prompt = buildExamNavPrompt();
     assert.match(prompt, /自测/);
+    assert.match(prompt, /多个「自测：测试」节点/);
     assert.match(prompt, /未找到自测节点/);
     assert.match(prompt, /scroll_down/);
     assert.match(prompt, /exam_done/);
+  });
+
+  it('builds nav prompt with ordinal targeting and redo hint', () => {
+    const redo = buildExamNavPrompt(2, true);
+    assert.match(redo, /第 3 个还没完成的自测/);
+    assert.match(redo, /重做 \/ 再考一次 \/ 重新测试/);
+    assert.match(redo, /无重做机会/);
+
+    const normal = buildExamNavPrompt(0, false);
+    assert.match(normal, /第一个还没完成的自测/);
+    assert.doesNotMatch(normal, /重做 \/ 再考一次/);
   });
 });
