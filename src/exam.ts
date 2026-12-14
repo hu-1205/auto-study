@@ -431,6 +431,7 @@ export async function readScoreFromPage(page: Page): Promise<number | null> {
 function trackPages(context: BrowserContext, firstPage: Page): {
   get: () => Page;
   dispose: () => Promise<void>;
+  closeExceptFirst: () => Promise<void>;
 } {
   let activePage = firstPage;
   const openedPages = new Set<Page>([firstPage]);
