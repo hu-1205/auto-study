@@ -215,7 +215,8 @@ export function buildExamAnswerPrompt(autoSubmit: boolean, progress: ExamProgres
   const submitRule = autoSubmit
     ? `3. 所有题目都已作答（选项都有选中标记，或答题卡里没有未答题）→ click "交卷 / 提交" 按钮
 4. 出现"确认交卷 / 确定提交"对话框 → click "确定"`
-    : `3. 所有题目都已作答 → 返回 exam_done，reason 写"全部作答完成，等待人工检查交卷"（注意：不要点交卷）`;
+    : `3. 所有题目都已作答 → 返回 exam_done，reason 写"全部作答完成，等待人工检查交卷"（注意：不要点交卷）
+4. 如果已经弹出"确定要交卷吗"之类的确认框（说明误点了交卷）→ click "取消 / 关闭"按钮取消交卷，然后返回 exam_done 并在 reason 里说明"已取消误触的交卷，等待人工检查交卷"`;
   return `【当前情况】你正在"自测：测试"的答题页面上。${progressText}
 【任务】这是医学继续教育课程的随堂自测，由你来作答。观察当前屏幕，只执行一步最该做的操作：
 0. 先清障 / 进入考试：
@@ -566,7 +567,9 @@ async function attemptExam(
         const reason = decision.reason;
         const domScore = await readScoreFromPage(page);
         const score = domScore ?? parseScore(reason);
-        if (!config.examAutoSubmit && /等待人工|人工检查|作答完成/.test(reason)) {
+        // 手动交卷模式：读不到分数 = 还没真正交卷（可能停在交卷确认框 / 答完待检查），
+        // 一律按"等人工"收场——不重试、不代交，防止误消耗平台允许的作答次数
+        if (!config.examAutoSubmit && score === null) {
           return { kind: 'manual_stop', note: reason };
         }
         if (/次数已用完|不可重做|无法重做|不能重做/.test(reason) && score === null) {
@@ -699,6 +702,18 @@ export async function runExamForCourse(
           redo = false;
         }
       } while (redo);
+
+      // 手动模式双保险：没读到分数就绝不当作"完成"（不写 NA 记录、不推进到下一个自测），
+      // 保持待考状态，下次运行重进后先核对已保存的答案、等人工交卷
+      if (testScore === null && !config.examAutoSubmit) {
+        return {
+          status: 'manual_stop',
+          scores,
+          testsDone: scores.length,
+          attempts: attemptsTotal,
+          note: `第 ${ordinal + 1} 个自测已答完（答案已由平台自动保存），等待人工检查交卷`,
+        };
+      }
 
       scores.push(testScore);
       logger.info('exam_test_done', `第 ${ordinal + 1} 个自测完成：${testScore ?? '分数读不到'} 分（作答 ${testAttempts} 次，累计完成 ${scores.length} 个）`, {
@@ -858,7 +873,7 @@ async function runExamCli(): Promise<void> {
     // 队列来源在 runExamsAfterCourses 内部合并：本地待考清单 + 平台"未完成"课程清单 − exam-done
     const summaries = await runExamsAfterCourses(context, [], config);
     if (summaries.length === 0) {
-      console.log('\n没有待完成的自测考试（平台“未完成”课程清单与本地待考清单都为空，或都已考完）。');
+      console.log('\n本次没有课程完成考试。中途出错跳过的课程仍保持待考状态，下次运行会自动接着做。');
       return;
     }
     console.log(`\n===== 自测考试完成：${summaries.length} 门 =====`);

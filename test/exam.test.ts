@@ -107,6 +107,8 @@ describe('exam helpers', () => {
     const manual = buildExamAnswerPrompt(false, null);
     assert.match(manual, /不要点交卷/);
     assert.match(manual, /等待人工检查交卷/);
+    // 误触交卷确认框时要点取消
+    assert.match(manual, /取消 \/ 关闭/);
   });
 
   it('builds nav prompt describing exam entry rules', () => {

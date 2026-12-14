@@ -10,7 +10,7 @@
  */
 import { createHash, randomInt } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { BrowserContext, Page } from 'playwright';
@@ -43,6 +43,8 @@ import { FatalError, askVlm, type VlmDecision } from './vlm.ts';
 
 const COURSES_FILE = join(ROOT, 'courses.txt');               // 待刷课程清单（留空时自动扫描“我的课程 → 未完成”）
 export const LAST_ACTION_FILE = join(DATA_DIR, 'last-action.jpg'); // 最近一次 AI 看到的画面
+const SHOTS_DIR = join(DATA_DIR, 'shots');                    // AI 截图环形缓冲（带时间戳，回放排查用）
+const SHOTS_KEEP = 60;                                        // 最多保留的张数
 
 const CHECK_INTERVAL = 20_000;        // 视频正常播放时，多久看一眼进度（毫秒）
 export const MAX_VLM_STREAK = 8;      // 普通卡点最多连续问大模型几次
@@ -260,15 +262,32 @@ export async function inspectVideo(page: Page): Promise<VideoState> {
 
 /**
  * 截取当前视口（JPEG，quality 75），覆盖保存到 data/last-action.jpg，并返回图片内容。
+ * 同时在 data/shots/ 留一份带时间戳的副本（环形保留最近 SHOTS_KEEP 张），便于事后回放 AI 每一步看到的画面。
  * 只截视口而不是整页：截图和鼠标坐标用的是同一套 1280x800 坐标系。
  */
 export async function snapshot(page: Page): Promise<Buffer | null> {
   try {
     const buffer = await page.screenshot({ type: 'jpeg', quality: 75, timeout: 15_000 });
     await writeFile(LAST_ACTION_FILE, buffer);
+    const shotFile = join(SHOTS_DIR, `shot-${Date.now()}.jpg`);
+    await mkdir(SHOTS_DIR, { recursive: true }).catch(() => {});
+    await writeFile(shotFile, buffer).catch(() => {});
+    void pruneShots();
     return buffer;
   } catch {
     return null; // 页面已关闭 / 崩溃 / 截图超时
+  }
+}
+
+/** 把 data/shots/ 里最老的截图删掉，只保留最近 SHOTS_KEEP 张 */
+async function pruneShots(): Promise<void> {
+  try {
+    const files = (await readdir(SHOTS_DIR)).filter(f => f.endsWith('.jpg')).sort();
+    for (const file of files.slice(0, Math.max(0, files.length - SHOTS_KEEP))) {
+      await unlink(join(SHOTS_DIR, file)).catch(() => {});
+    }
+  } catch {
+    // 目录不存在 / 删除失败都不影响主流程
   }
 }
 
