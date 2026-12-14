@@ -24,6 +24,15 @@ describe('exam helpers', () => {
     assert.equal(parseScore(''), null);
   });
 
+  it('ignores pass-line / full-score / total-score numbers and prefers latest score', () => {
+    // 实跑踩过的坑：说明页的"通过分数 60 分"被误读成成绩 60
+    assert.equal(parseScore('通过分数 60分'), null);
+    assert.equal(parseScore('总分 100分'), null);
+    assert.equal(parseScore('满分：100分'), null);
+    // 成绩页同时显示最高/本次时，取"本次"
+    assert.equal(parseScore('最高成绩：60分 本次成绩：20分 正确率：60%'), 20);
+  });
+
   it('decides whether to retry a low-score exam', () => {
     assert.equal(shouldRetryExam(59, 1, 60, 2), true);
     assert.equal(shouldRetryExam(60, 1, 60, 2), false); // 及格不重做
@@ -109,6 +118,11 @@ describe('exam helpers', () => {
     assert.match(manual, /等待人工检查交卷/);
     // 误触交卷确认框时要点取消
     assert.match(manual, /取消 \/ 关闭/);
+
+    // DOM 勾选数注入 + 交卷红线
+    const withStats = buildExamAnswerPrompt(true, null, 3);
+    assert.match(withStats, /已勾选 3 个选项/);
+    assert.match(withStats, /交卷红线/);
   });
 
   it('builds nav prompt describing exam entry rules', () => {

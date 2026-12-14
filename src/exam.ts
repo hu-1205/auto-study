@@ -77,8 +77,15 @@ export interface ExamProgress {
 
 /** 从成绩文本里提取 0~100 的分数；提取不到返回 null */
 export function parseScore(text: string): number | null {
-  const normalized = text.replace(/\s+/g, '');
+  // 剔除"通过分数 / 及格线 / 满分 / 总分 + 数字"这类干扰项：测试说明页上就有
+  // "通过分数 60 分 / 总分 100 分"，不剔除会把及格线或满分误读成考试成绩（实跑踩过的坑）。
+  // 注意必须连同数字一起删，否则剩下的"：60分"还会被兜底正则捞回来
+  const normalized = text
+    .replace(/\s+/g, '')
+    .replace(/(?:通过分数|及格分数|及格线|满分|总分)[:：是]?\d{1,3}分?/g, '');
   const patterns: RegExp[] = [
+    // 优先取"本次成绩/本次得分"：成绩页可能同时显示"最高成绩 60 / 本次成绩 20"
+    /(?:本次|最新)(?:考试)?(?:成绩|得分|分数)[:：是]?(\d{1,3})分?/,
     /(?:得分|成绩|分数|score)[:：是]?(\d{1,3})分?/i,
     /(\d{1,3})分/,
   ];
@@ -210,15 +217,20 @@ export function buildExamNavPrompt(ordinal = 0, redoHint = false): string {
 }
 
 /** 任务：答题主循环（每次调用只做一步）。autoSubmit=false 时不交卷，答完即停等人工 */
-export function buildExamAnswerPrompt(autoSubmit: boolean, progress: ExamProgress | null): string {
+export function buildExamAnswerPrompt(autoSubmit: boolean, progress: ExamProgress | null, answered: number | null = null): string {
   const progressText = progress ? `DOM 探测到答题进度：${progress.text}。` : '';
+  const answeredText =
+    answered !== null
+      ? `DOM 探测到当前已勾选 ${answered} 个选项（勾选数明显少于题目总数说明还有未答题）。`
+      : '';
   const submitRule = autoSubmit
     ? `3. 所有题目都已作答（选项都有选中标记，或答题卡里没有未答题）→ click "交卷 / 提交" 按钮
 4. 出现"确认交卷 / 确定提交"对话框 → click "确定"`
     : `3. 所有题目都已作答 → 返回 exam_done，reason 写"全部作答完成，等待人工检查交卷"（注意：不要点交卷）
 4. 如果已经弹出"确定要交卷吗"之类的确认框（说明误点了交卷）→ click "取消 / 关闭"按钮取消交卷，然后返回 exam_done 并在 reason 里说明"已取消误触的交卷，等待人工检查交卷"`;
-  return `【当前情况】你正在"自测：测试"的答题页面上。${progressText}
+  return `【当前情况】你正在"自测：测试"的答题页面上。${progressText}${answeredText}
 【任务】这是医学继续教育课程的随堂自测，由你来作答。观察当前屏幕，只执行一步最该做的操作：
+【交卷红线】DOM 显示的勾选数明显少于题目总数、或答题卡上还有未答/灰色题号时，绝不点击"交卷/提交"——宁可多滚动检查一遍，也绝不能交白卷。
 0. 先清障 / 进入考试：
    - 有浮层/弹窗挡住页面（"欢迎回来…点击下方按钮继续学习"引导面板、"学习助手"、公告等）→ 先 click 它右上角的关闭按钮（× / 关闭）
    - 当前还是测试说明页（显示 开放时间/作答时长/通过分数/题目构成 等，还没有题目）→ click "开始考试 / 开始测试 / 继续学习"按钮进入答题
@@ -259,7 +271,9 @@ const EXAM_PAGE_HINT_PATTERN =
 export async function tryClickExamNode(page: Page, ordinal = 0): Promise<boolean> {
   for (const frame of page.frames()) {
     try {
-      const clicked = await frame.evaluate(index => {
+      const marked = await frame.evaluate(index => {
+        // 清掉上次残留的标记
+        document.querySelectorAll('[data-exam-node-target]').forEach(el => el.removeAttribute('data-exam-node-target'));
         const nodes = Array.from(document.querySelectorAll('a, span, div, li, p, td')).filter(el => {
           const t = (el.textContent || '').trim();
           if (!/自测/.test(t) || t.length > 20) return false;
@@ -284,12 +298,15 @@ export async function tryClickExamNode(page: Page, ordinal = 0): Promise<boolean
         );
         const target = (pending[index] ?? pending[pending.length - 1]) as HTMLElement;
         target.scrollIntoView({ block: 'center' });
-        target.click();
+        target.setAttribute('data-exam-node-target', '1');
         return true;
       }, ordinal);
-      if (clicked) return true;
+      if (!marked) continue;
+      // 用 Playwright 真实鼠标点击：webtrn 的目录树不响应 JS 合成的 click 事件（实跑踩过的坑）
+      await frame.locator('[data-exam-node-target]').first().click({ timeout: 5_000 });
+      return true;
     } catch {
-      // 这个 frame 刚好在跳转 / 销毁，跳过看下一个
+      // 这个 frame 刚好在跳转 / 点击失败，跳过看下一个
     }
   }
   return false;
@@ -361,6 +378,28 @@ async function dismissFloatingOverlay(page: Page): Promise<boolean> {
     }
   }
   return false;
+}
+
+/**
+ * DOM 探测当前已勾选的选项控件数（单选 + 复选，跨 frame 汇总）。
+ * 页面上没有选项控件（不在答题页）时返回 null，无法区分时也返回 null。
+ */
+export async function probeSelectionCount(page: Page): Promise<number | null> {
+  let checked = 0;
+  let hasInputs = false;
+  for (const frame of page.frames()) {
+    try {
+      const stats = await frame.evaluate(() => ({
+        checked: document.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked').length,
+        inputs: document.querySelectorAll('input[type="radio"], input[type="checkbox"]').length,
+      }));
+      checked += stats.checked;
+      if (stats.inputs > 0) hasInputs = true;
+    } catch {
+      // frame 跳转中，跳过
+    }
+  }
+  return hasInputs ? checked : null;
 }
 
 /** 尽力从成绩页 DOM 里读分数；读不到返回 null */
@@ -540,8 +579,9 @@ async function attemptExam(
   while (streak < getStreakLimit('exam')) {
     page = tracker.get();
     const progress = await probeExamProgress(page);
-    // 卡点指纹：题号进度或 URL 变了 = 在推进，熔断计数清零
-    const signature = `${page.url()}|${progress?.text ?? ''}`;
+    const answered = await probeSelectionCount(page);
+    // 卡点指纹：题号进度 / URL / 勾选数变了 = 在推进，熔断计数清零
+    const signature = `${page.url()}|${progress?.text ?? ''}|${answered ?? ''}`;
     if (signature !== lastSignature) {
       streak = 0;
       lastSignature = signature;
@@ -562,7 +602,11 @@ async function attemptExam(
       return { kind: 'blocked', note: `画面已连续多轮操作无任何变化，提前止损（截图：${LAST_ACTION_FILE}）` };
     }
 
-    const decision = await askVlm(shot.toString('base64'), buildExamAnswerPrompt(config.examAutoSubmit, progress), true);
+    const decision = await askVlm(
+      shot.toString('base64'),
+      buildExamAnswerPrompt(config.examAutoSubmit, progress, answered),
+      true,
+    );
     logger.info(
       'exam_decision',
       `[AI·答题] ${decision.action}：${decision.reason}`,
@@ -584,16 +628,37 @@ async function attemptExam(
         if (/次数已用完|不可重做|无法重做|不能重做/.test(reason) && score === null) {
           return { kind: 'blocked', note: reason };
         }
+        // 自动模式：没有真实分数就不采信"已完成"（防止把说明页/确认框/交卷成功弹窗误当成绩页），
+        // 继续循环让模型接着操作；持续误报由熔断兜底
+        if (score === null) {
+          logger.warn('exam_done_without_score', `模型返回 exam_done 但读不到分数，不采信，继续作答：${reason}`);
+          await sleep(5_000);
+          break;
+        }
         return { kind: 'submitted', score };
       }
       case 'wait':
         await sleep(5_000);
         break;
-      case 'click':
       case 'scroll_down':
         await performAction(page, decision, EXAM_PACING);
         await sleep(2_000); // 给页面切换/选项高亮一点时间
         break;
+      case 'click': {
+        // 提交保护：勾选数过少（对照 10 题卷，正常答完至少 10 个勾选）却要点"交卷/提交"，
+        // 一律拦截——实跑踩过的坑：模型把空白卷误判成"全部已答"就交卷，得了 20 分
+        if (answered !== null && answered < 5 && /交卷|提交/.test(decision.reason)) {
+          logger.warn('exam_submit_veto', `选项仅勾选 ${answered} 个，拦截疑似误判的交卷点击：${decision.reason}`, {
+            answered,
+            reason: decision.reason,
+          });
+          await sleep(5_000);
+          break;
+        }
+        await performAction(page, decision, EXAM_PACING);
+        await sleep(2_000); // 给页面切换/选项高亮一点时间
+        break;
+      }
       case 'course_done':
         // 答题阶段不该出现：把 course_done 当作 exam_done 处理兜底
         {
