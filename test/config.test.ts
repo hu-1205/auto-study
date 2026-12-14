@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { ConfigError, DEFAULT_LOGIN_URL, DEFAULT_LOG_FILE, DEFAULT_VLM_MODEL, loadConfig } from '../src/config.ts';
+import {
+  ConfigError,
+  DEFAULT_LOGIN_URL,
+  DEFAULT_LOG_FILE,
+  DEFAULT_VLM_MODEL,
+  isCourseSkipped,
+  loadConfig,
+} from '../src/config.ts';
 
 // 占位用的假 Key：由片段拼接而成，避免被凭据扫描器误判为真实硬编码密钥
 const FAKE_API_KEY = ['test', 'key', '123'].join('-');
@@ -18,6 +25,7 @@ describe('loadConfig', () => {
     assert.equal(cfg.examAutoSubmit, true);
     assert.equal(cfg.examPassScore, 60);
     assert.equal(cfg.examMaxAttempts, 2);
+    assert.deepEqual(cfg.skipCourses, []);
     assert.equal(cfg.logLevel, 'info');
     assert.equal(cfg.logFormat, 'pretty');
     assert.equal(cfg.logFile, DEFAULT_LOG_FILE);
@@ -42,6 +50,7 @@ describe('loadConfig', () => {
         LOGIN_URL: 'https://example.com/login',
         CENTER_URL: 'https://example.com/center',
         AUTO_DISCOVER: 'true',
+        SKIP_COURSES: ' 医疗大模型，核医学；肿瘤放射 ,  ',
         EXAM_AUTO_SUBMIT: 'false',
         EXAM_PASS_SCORE: '  70  ',
         EXAM_MAX_ATTEMPTS: '3',
@@ -57,6 +66,7 @@ describe('loadConfig', () => {
     assert.equal(cfg.loginUrl, 'https://example.com/login');
     assert.equal(cfg.centerUrl, 'https://example.com/center');
     assert.equal(cfg.autoDiscover, true);
+    assert.deepEqual(cfg.skipCourses, ['医疗大模型', '核医学', '肿瘤放射']);
     assert.equal(cfg.examAutoSubmit, false);
     assert.equal(cfg.examPassScore, 70);
     assert.equal(cfg.examMaxAttempts, 3);
@@ -114,5 +124,20 @@ describe('loadConfig', () => {
       () => loadConfig({ requireApiKey: false, envSource: { EXAM_MAX_ATTEMPTS: '0' } }),
       (err: unknown) => err instanceof ConfigError && err.message.includes('EXAM_MAX_ATTEMPTS'),
     );
+  });
+
+  it('matches skip keywords against course title or url', () => {
+    assert.equal(
+      isCourseSkipped({ title: '医疗大模型精调与智能体构建（2024）', url: 'https://x.com/c/1' }, ['医疗大模型']),
+      true,
+    );
+    // URL 命中也跳过（courses.txt 手工模式没有标题时靠它）
+    assert.equal(isCourseSkipped({ title: '', url: 'https://bjmu-kfkc.webtrn.cn/learn/abc123' }, ['abc123']), true);
+    // 大小写不敏感
+    assert.equal(isCourseSkipped({ title: 'AI Course', url: 'https://x.com/1' }, ['ai course']), true);
+    assert.equal(isCourseSkipped({ title: '老年健康照护', url: 'https://x.com/old' }, ['医疗大模型']), false);
+    // 空清单 / 空关键词不跳过任何课程
+    assert.equal(isCourseSkipped({ title: '任意课程', url: 'https://x.com/1' }, []), false);
+    assert.equal(isCourseSkipped({ title: '任意课程', url: 'https://x.com/1' }, ['']), false);
   });
 });

@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import type { BrowserContext, Locator, Page } from 'playwright';
-import { AUTH_FILE, DONE_FILE, LoginExpiredError, loadConfig } from './config.ts';
+import { AUTH_FILE, DONE_FILE, LoginExpiredError, isCourseSkipped, loadConfig } from './config.ts';
 import { logger } from './logger.ts';
 import { launchPersistentContext } from './login.ts';
 
@@ -409,8 +409,16 @@ async function runDiscoverCli(): Promise<void> {
   });
   try {
     const discovered = await discoverUnfinishedCourses(context, config.centerUrl);
-    const pending = discovered.filter(c => !doneSet.has(c.url));
-    console.log(`\n共发现 ${discovered.length} 门未完成课程（其中 ${pending.length} 门尚未完成视频学习）：`);
+    // 预览清单同样应用 SKIP_COURSES 过滤，并单独列出被跳过的课程，与 npm start 行为一致
+    const skipped = discovered.filter(c => isCourseSkipped(c, config.skipCourses));
+    const pending = discovered.filter(c => !doneSet.has(c.url) && !isCourseSkipped(c, config.skipCourses));
+    if (skipped.length > 0) {
+      console.log(`以下 ${skipped.length} 门课程命中 SKIP_COURSES，已跳过：`);
+      for (const course of skipped) {
+        console.log(`  - ${course.title || course.url}`);
+      }
+    }
+    console.log(`\n共发现 ${discovered.length} 门未完成课程（其中 ${pending.length} 门待处理）：`);
     for (const [i, course] of pending.entries()) {
       console.log(`  ${i + 1}. ${formatPendingQuizLine(course)}`);
     }

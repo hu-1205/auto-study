@@ -26,6 +26,7 @@ import {
   PENDING_QUIZ_FILE,
   LoginExpiredError,
   ConfigError,
+  isCourseSkipped,
   loadConfig,
   type AppConfig,
 } from './config.ts';
@@ -679,7 +680,16 @@ export async function runExamsAfterCourses(
   const pendingContent = await readFile(PENDING_QUIZ_FILE, 'utf8').catch(() => '');
   const doneContent = await readFile(EXAM_DONE_FILE, 'utf8').catch(() => '');
   const discovered = await discoverExamCandidates(context, config);
-  const queue = mergeExamQueue([...freshCourses, ...discovered], pendingContent, doneContent);
+  const merged = mergeExamQueue([...freshCourses, ...discovered], pendingContent, doneContent);
+  // SKIP_COURSES 命中的课程连考试一起跳过
+  const skippedCourses = merged.filter(c => isCourseSkipped(c, config.skipCourses));
+  for (const course of skippedCourses) {
+    logger.info('exam_course_skipped', `已按 SKIP_COURSES 跳过考试：${course.title || course.url}`, {
+      title: course.title,
+      url: course.url,
+    });
+  }
+  const queue = merged.filter(c => !isCourseSkipped(c, config.skipCourses));
 
   if (queue.length === 0) {
     logger.info('exam_queue_empty', '没有待完成的自测考试');

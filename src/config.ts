@@ -45,6 +45,8 @@ export interface AppConfig {
   examPassScore: number;
   /** 单场自测最多作答次数（含首次），1~5 */
   examMaxAttempts: number;
+  /** 跳过的课程关键词清单：课程标题或 URL 命中任一关键词就整门课跳过（不刷视频、不做自测） */
+  skipCourses: string[];
   logLevel: LogLevel;
   logFormat: LogFormat;
   /** 空字符串表示关闭文件日志 */
@@ -176,19 +178,25 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     errors.push(`EXAM_MAX_ATTEMPTS 必须是 1~5 的整数（含首次作答），当前值：${examMaxAttemptsRaw}`);
   }
 
-  // 10. LOG_LEVEL
+  // 10. SKIP_COURSES：逗号 / 中文逗号 / 分号 / 换行分隔的关键词，课程标题或 URL 命中即整门课跳过
+  const skipCourses = read('SKIP_COURSES')
+    .split(/[,，;；\r\n]+/)
+    .map(s => s.trim())
+    .filter(s => s !== '');
+
+  // 11. LOG_LEVEL
   const logLevelRaw = read('LOG_LEVEL', 'info').toLowerCase() as LogLevel;
   if (!VALID_LOG_LEVELS.has(logLevelRaw)) {
     errors.push(`LOG_LEVEL 只能是 debug / info / warn / error，当前值：${logLevelRaw}`);
   }
 
-  // 11. LOG_FORMAT
+  // 12. LOG_FORMAT
   const logFormatRaw = read('LOG_FORMAT', 'pretty').toLowerCase() as LogFormat;
   if (!VALID_LOG_FORMATS.has(logFormatRaw)) {
     errors.push(`LOG_FORMAT 只能是 pretty 或 json，当前值：${logFormatRaw}`);
   }
 
-  // 12. LOG_FILE：默认写 data/run.jsonl；填 false / off / none 可关闭
+  // 13. LOG_FILE：默认写 data/run.jsonl；填 false / off / none 可关闭
   const logFileRaw = read('LOG_FILE');
   const logFile =
     logFileRaw === ''
@@ -212,8 +220,20 @@ export function loadConfig(options: LoadConfigOptions = {}): AppConfig {
     examAutoSubmit,
     examPassScore,
     examMaxAttempts,
+    skipCourses,
     logLevel: logLevelRaw,
     logFormat: logFormatRaw,
     logFile,
   };
+}
+
+/** 判断一门课程是否命中跳过清单：标题或 URL 包含任一关键词（不区分大小写）即跳过 */
+export function isCourseSkipped(course: { title?: string; url: string }, patterns: string[]): boolean {
+  const title = (course.title ?? '').trim().toLowerCase();
+  const url = course.url.trim().toLowerCase();
+  return patterns.some(pattern => {
+    const keyword = pattern.trim().toLowerCase();
+    if (!keyword) return false;
+    return (title !== '' && title.includes(keyword)) || url.includes(keyword);
+  });
 }

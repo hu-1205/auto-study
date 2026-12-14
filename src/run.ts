@@ -19,6 +19,7 @@ import {
   DONE_FILE,
   LoginExpiredError,
   PENDING_QUIZ_FILE,
+  isCourseSkipped,
   loadConfig,
 } from './config.ts';
 import {
@@ -644,7 +645,16 @@ async function main(): Promise<void> {
       candidates = manualUrls.map(url => ({ title: '', url }));
     }
 
-    const courses = candidates.filter(c => !done.has(c.url));
+    const notDone = candidates.filter(c => !done.has(c.url));
+    // SKIP_COURSES 命中的课程整门跳过（不刷视频也不考试），打日志留痕
+    const skippedCourses = notDone.filter(c => isCourseSkipped(c, config.skipCourses));
+    for (const course of skippedCourses) {
+      logger.info('course_skipped', `已按 SKIP_COURSES 跳过：${course.title || course.url}`, {
+        title: course.title,
+        url: course.url,
+      });
+    }
+    const courses = notDone.filter(c => !isCourseSkipped(c, config.skipCourses));
     if (courses.length === 0) {
       logger.info('no_courses', '没有需要刷的视频课程：全部课程已完成视频学习，或未发现待看课程。接下来检查自测考试。');
     } else {
