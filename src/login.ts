@@ -7,32 +7,19 @@
  *   2. 作为"启动入口"：被直接运行时（npm run login），打开有头 Chrome 让你手动登录，
  *      然后把登录态保存到 data/auth.json。
  */
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import readline from 'node:readline';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import dotenv from 'dotenv';
+import { pathToFileURL } from 'node:url';
 import { chromium, type Browser, type BrowserContext } from 'playwright';
+import { AUTH_FILE, DATA_DIR, PROFILE_DIR, ROOT, ensureEnvLoaded, loadConfig } from './config.ts';
+import { logger } from './logger.ts';
 
-// ───────────── 路径与环境变量 ─────────────
+export { AUTH_FILE, DATA_DIR, PROFILE_DIR, ROOT };
 
-/** 项目根目录：以"本文件所在位置"往上一层为基准，和终端当前在哪个目录无关 */
-export const ROOT = fileURLToPath(new URL('../', import.meta.url));
-/** 运行数据统一放这里（登录态、已刷完清单、排查截图） */
-export const DATA_DIR = join(ROOT, 'data');
-/** 登录态文件：保存 Cookie + localStorage，相当于一张"免登录票据" */
-export const AUTH_FILE = join(DATA_DIR, 'auth.json');
-
-// 把 .env 里的配置加载进 process.env（类比 Spring 启动时读 application.properties）
-dotenv.config({ path: join(ROOT, '.env') });
-
-/** 读环境变量；没配置或为空串时返回默认值 */
-function env(name: string, fallback = ''): string {
-  return process.env[name]?.trim() || fallback;
-}
+ensureEnvLoaded();
 
 /** 是否无头模式（true = 不显示浏览器窗口，纯后台跑） */
-export const isHeadless = () => env('HEADLESS', 'false') === 'true';
+export const isHeadless = () => (process.env.HEADLESS?.trim().toLowerCase() || 'false') === 'true';
 
 /**
  * 视口尺寸锁死 1280x800，且 1 个 CSS 像素 = 1 个截图像素。
@@ -42,31 +29,92 @@ export const VIEWPORT = { width: 1280, height: 800 } as const;
 
 // ───────────── 浏览器 ─────────────
 
+const CHROME_ARGS = [
+  '--autoplay-policy=no-user-gesture-required', // 不需要用户点击就允许自动播放
+  '--disable-background-timer-throttling',      // 窗口在后台时，网页定时器不被降频
+  '--disable-renderer-backgrounding',           // 窗口在后台时，渲染进程不被降低优先级
+  '--mute-audio',                               // 静音
+  '--window-size=1280,900',                     // 窗口比 1280x800 的视口略高，有头模式下正好能看到整个页面
+];
+
 /**
  * 启动系统里安装的官方 Chrome。
  * 注意不能用 Playwright 自带的 Chromium：它是开源版，没有 H.264 解码器，课程视频会黑屏。
  *
- * @param headless 是否无头（不显示窗口）
+ * @param headless       是否无头（不显示窗口）
+ * @param executablePath 可选的 Chrome 可执行文件路径
  */
-export async function launchChrome(headless = isHeadless()): Promise<Browser> {
-  const executablePath = env('CHROME_EXECUTABLE_PATH');
+export async function launchChrome(
+  headless = isHeadless(),
+  executablePath = process.env.CHROME_EXECUTABLE_PATH?.trim() || '',
+): Promise<Browser> {
   try {
     return await chromium.launch({
       headless,
       // 二选一：.env 里指定了 chrome.exe 路径就用它；否则用 channel 让 Playwright 自动去找官方 Chrome
       ...(executablePath ? { executablePath } : { channel: 'chrome' }),
-      args: [
-        '--autoplay-policy=no-user-gesture-required', // 不需要用户点击就允许自动播放
-        '--disable-background-timer-throttling',      // 窗口在后台时，网页定时器不被降频
-        '--disable-renderer-backgrounding',           // 窗口在后台时，渲染进程不被降低优先级
-        '--mute-audio',                               // 静音
-        '--window-size=1280,900',                     // 窗口比 1280x800 的视口略高，有头模式下正好能看到整个页面
-      ],
+      args: CHROME_ARGS,
     });
   } catch (err) {
     throw new Error(
       `启动 Chrome 失败：${(err as Error).message}\n` +
         '请确认电脑上安装了官方 Google Chrome；如果它装在非默认位置，请在 .env 里填写 CHROME_EXECUTABLE_PATH。',
+    );
+  }
+}
+
+/**
+ * 以“非隐身持久化配置目录”启动官方 Chrome（data/chrome-profile）。
+ * 相比 browser.newContext() 的隐身模式，非隐身模式不会默认拦截第三方 Cookie，
+ * 能避免 bdyxt.com.cn / webtrn.cn 等跨域单点登录（SSO）陷入来回跳转死循环。
+ */
+export async function launchPersistentContext(
+  options: {
+    headless?: boolean;
+    executablePath?: string;
+    injectAntiSwitch?: boolean;
+    /** 是否从 data/auth.json 恢复会话级 Cookie（如 JSESSIONID），避免浏览器重启后会话 Cookie 丢失 */
+    withAuth?: boolean;
+  } = {},
+): Promise<BrowserContext> {
+  const {
+    headless = isHeadless(),
+    executablePath = process.env.CHROME_EXECUTABLE_PATH?.trim() || '',
+    injectAntiSwitch = true,
+    withAuth = false,
+  } = options;
+  mkdirSync(PROFILE_DIR, { recursive: true });
+  try {
+    const context = await chromium.launchPersistentContext(PROFILE_DIR, {
+      headless,
+      ...(executablePath ? { executablePath } : { channel: 'chrome' }),
+      viewport: VIEWPORT,
+      deviceScaleFactor: 1,
+      args: CHROME_ARGS,
+    });
+    if (withAuth && existsSync(AUTH_FILE)) {
+      try {
+        const raw = JSON.parse(readFileSync(AUTH_FILE, 'utf8')) as {
+          cookies?: Parameters<BrowserContext['addCookies']>[0];
+        };
+        if (Array.isArray(raw.cookies) && raw.cookies.length > 0) {
+          await context.addCookies(raw.cookies);
+          logger.debug('auth_cookies_restored', `已从 auth.json 恢复 ${raw.cookies.length} 条 Cookie`, {
+            count: raw.cookies.length,
+          });
+        }
+      } catch (err) {
+        logger.warn('auth_cookies_restore_failed', `恢复 auth.json Cookie 失败：${(err as Error).message}`);
+      }
+    }
+    if (injectAntiSwitch) {
+      await context.addInitScript({ content: ANTI_SWITCH_SCRIPT });
+    }
+    return context;
+  } catch (err) {
+    throw new Error(
+      `启动 Chrome 失败：${(err as Error).message}\n` +
+        '请确认电脑上安装了官方 Google Chrome（且没有另一个 auto-study 进程正在占用浏览器）；如装在非默认位置，请在 .env 里填写 CHROME_EXECUTABLE_PATH。',
     );
   }
 }
@@ -112,13 +160,20 @@ const ANTI_SWITCH_SCRIPT = `
  *
  * @param withAuth 是否带上 data/auth.json 里的登录态
  */
-export async function createContext(browser: Browser, withAuth: boolean): Promise<BrowserContext> {
+export async function createContext(
+  browser: Browser,
+  withAuth: boolean,
+  options: { injectAntiSwitch?: boolean } = {},
+): Promise<BrowserContext> {
+  const { injectAntiSwitch = true } = options;
   const context = await browser.newContext({
     viewport: VIEWPORT,        // 视口锁死 1280x800
     deviceScaleFactor: 1,      // 1 个 CSS 像素 = 1 个截图像素，模型给的坐标才能直接点
     ...(withAuth ? { storageState: AUTH_FILE } : {}),
   });
-  await context.addInitScript({ content: ANTI_SWITCH_SCRIPT });
+  if (injectAntiSwitch) {
+    await context.addInitScript({ content: ANTI_SWITCH_SCRIPT });
+  }
   return context;
 }
 
@@ -129,18 +184,49 @@ export async function createContext(browser: Browser, withAuth: boolean): Promis
  * 结束方式二选一：回终端按【回车】，或者直接关掉 Chrome 窗口。
  */
 async function saveLoginState(): Promise<void> {
+  const config = loadConfig({ requireApiKey: false });
+  logger.configure({ level: config.logLevel, format: config.logFormat, filePath: config.logFile });
+
   mkdirSync(DATA_DIR, { recursive: true });
-  const browser = await launchChrome(false); // 登录必须看得到窗口，强制有头
+  // 登录采态使用非隐身持久化配置且不注入防切屏脚本，避免第三方 Cookie 被拦截导致 SSO 跳转循环
+  const context = await launchPersistentContext({
+    headless: false,
+    executablePath: config.chromeExecutablePath,
+    injectAntiSwitch: false,
+  });
+  let isClosed = false;
+  const closed = new Promise<void>(resolve =>
+    context.once('close', () => {
+      isClosed = true;
+      resolve();
+    }),
+  );
+
   try {
-    const context = await createContext(browser, false);
-    await context.newPage().then(page => page.goto(env('LOGIN_URL', 'https://bjmu-kfkc.webtrn.cn/')));
+    const page = context.pages()[0] ?? (await context.newPage());
+    let lastNavUrl = '';
+    page.on('framenavigated', frame => {
+      if (frame !== page.mainFrame()) return;
+      const current = frame.url();
+      if (current && current !== lastNavUrl) {
+        lastNavUrl = current;
+        // 去掉查询参数，避免单点登录跳转 URL 里的 ticket / passwd 写入日志
+        const safeUrl = current.split('?')[0];
+        logger.debug('login_nav', `页面跳转到：${safeUrl}`, { url: safeUrl });
+      }
+    });
 
-    // 每 3 秒自动保存一次登录态：即使你直接关掉浏览器窗口，登录态也已经落盘
-    const save = () => context.storageState({ path: AUTH_FILE }).catch(() => {}); // 窗口已关闭时会报错，忽略即可
-    const autoSave = setInterval(() => void save(), 3000);
-    const closed = new Promise<void>(resolve => browser.once('disconnected', () => resolve()));
+    await page.goto(config.loginUrl, { waitUntil: 'domcontentloaded', timeout: 60_000 });
 
-    console.log('\n请在打开的 Chrome 窗口里完成登录（账号 / 密码 / 验证码）。\n');
+    // 注意：绝对不能在用户登录期间用 setInterval 轮询 context.storageState()！
+    // 原因：页面里嵌有跨域客服 iframe（如 livechat.webtrn.cn），Playwright 的 storageState()
+    // 为了读取跨域 origin 的 localStorage，每次都会新建一个临时标签页跳转过去再关掉（visitOrigins），
+    // 在有头模式下会导致浏览器每 3 秒闪出一个新标签页来回跳，根本没法输入账号密码。
+    // 现在使用 launchPersistentContext，登录态已由 Chrome 实时自动落盘到 data/chrome-profile。
+
+    logger.info('login_start', '请在打开的 Chrome 窗口里完成登录（账号 / 密码 / 验证码）。', {
+      loginUrl: config.loginUrl,
+    });
     const rl = process.stdin.isTTY
       ? readline.createInterface({ input: process.stdin, output: process.stdout })
       : null;
@@ -154,20 +240,23 @@ async function saveLoginState(): Promise<void> {
       ]);
       rl.close();
     } else {
-      console.log('当前终端接收不到键盘输入：登录完成后，直接关闭 Chrome 窗口即可。\n');
+      logger.info('login_no_tty', '当前终端接收不到键盘输入：登录完成后，直接关闭 Chrome 窗口即可。');
       await closed;
     }
-    clearInterval(autoSave);
 
-    if (browser.isConnected()) {
-      await save();
-      console.log(`\n登录态已保存：${AUTH_FILE}`);
-      await browser.close();
+    if (!isClosed) {
+      await context.storageState({ path: AUTH_FILE }).catch(() => {});
+      logger.info('login_saved', `登录态已保存：${PROFILE_DIR}`);
+      await context.close();
     } else {
-      console.log(`\n浏览器已关闭，登录态已自动保存：${AUTH_FILE}`);
+      // 用户直接关闭了窗口：登录态已由 Chrome 自动写入 PROFILE_DIR，补写标记文件供启动前检查
+      if (!existsSync(AUTH_FILE)) {
+        writeFileSync(AUTH_FILE, JSON.stringify({ cookies: [], origins: [] }, null, 2), 'utf8');
+      }
+      logger.info('login_saved_on_close', `浏览器已关闭，登录态已自动保存在：${PROFILE_DIR}`);
     }
   } catch (err) {
-    await browser.close().catch(() => {});
+    await context.close().catch(() => {});
     throw err;
   }
 }

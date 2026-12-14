@@ -12,5 +12,5 @@
     "skipLibCheck": true,                     // 不检查 node_modules 里第三方包的 .d.ts，加快速度
     "types": ["node"]                         // 引入 Node 自带 API 的类型定义（process、fs 等），来自 @types/node
   },
-  "include": ["src"]                          // 只检查 src 目录
+  "include": ["src", "test"]                  // 检查 src 和 test 目录
 }

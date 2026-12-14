@@ -6,9 +6,11 @@
  *
  * 直接用 Node 自带的 fetch 调 HTTP 接口，不引入任何 SDK。
  */
+import { ConfigError, DEFAULT_VLM_MODEL } from './config.ts';
+import { logger } from './logger.ts';
 import { VIEWPORT } from './login.ts';
 
-export type VlmAction = 'click' | 'scroll_down' | 'wait' | 'course_done' | 'login_expired';
+export type VlmAction = 'click' | 'scroll_down' | 'wait' | 'course_done' | 'login_expired' | 'exam_done';
 
 /** 模型给出的一个决策 */
 export interface VlmDecision {
@@ -22,7 +24,7 @@ export interface VlmDecision {
 /** 配置类错误（API Key 没填、模型名写错……）。重试没有意义，程序应直接退出 */
 export class FatalError extends Error {}
 
-const DEFAULT_MODEL = 'glm-4.6v-flashx';
+const DEFAULT_MODEL = DEFAULT_VLM_MODEL;
 // 接口地址写死为智谱官方域名的字面量，不做成配置项——从根上杜绝
 // "API Key / 截图被发往其它地址"的风险（SSRF），也就不需要运行时再校验。
 const API_URL = 'https://open.bigmodel.cn/api/paas/v4/chat/completions';
@@ -34,17 +36,18 @@ const SYSTEM_PROMPT = `你是一个网页操作助手，正在帮用户操作"�
 【输出格式】只输出一个 JSON 对象，不要输出任何其它文字，也不要用 Markdown 代码块包裹：
 {"action":"动作","box":[x1,y1,x2,y2],"reason":"一句话中文说明"}
 
-【action 只能是下面 5 个之一】
+【action 只能是下面 6 个之一】
 - click：点击某个元素，box 框住要点击的元素
 - scroll_down：向下滚动某个区域，box 框住需要滚动的区域（比如右侧的课程目录栏）
 - wait：暂时不需要操作 / 页面还在加载 / 没把握
 - course_done：课程目录里所有视频小节都已完成（都带绿色对勾）
 - login_expired：页面要求重新登录（出现登录框、账号密码输入框、提示登录已失效等）
+- exam_done：自测考试流程已走完（已看到成绩，或页面明确提示无法继续做题）
 
 【坐标规则】
 - box 使用 0~1000 的归一化坐标：截图左上角是 (0,0)，右下角是 (1000,1000)。
   例：元素位于截图水平 40%、垂直 50% 的位置，则 x ≈ 400，y ≈ 500。
-- wait / course_done / login_expired 时 box 填 [0,0,0,0]。
+- wait / course_done / exam_done / login_expired 时 box 填 [0,0,0,0]。
 - 没把握时返回 wait：宁可不动，也不要乱点。`;
 
 // ───────────── 对外主入口 ─────────────
@@ -87,8 +90,10 @@ export async function askVlm(
     try {
       return await requestOnce(API_URL, apiKey, body);
     } catch (err) {
-      if (err instanceof FatalError || attempt >= 3) throw err;
-      console.warn(`[警告] 视觉模型调用失败，准备第 ${attempt + 1} 次重试：${(err as Error).message}`);
+      if (err instanceof FatalError || err instanceof ConfigError || attempt >= 3) throw err;
+      logger.warn('vlm_retry', `视觉模型调用失败，准备第 ${attempt + 1} 次重试：${(err as Error).message}`, {
+        attempt,
+      });
       await sleep(attempt * 3000);
     }
   }
@@ -131,7 +136,7 @@ async function requestOnce(url: string, apiKey: string, body: string): Promise<V
 
 // ───────────── 坐标防呆解析器 ─────────────
 
-const ACTIONS: readonly VlmAction[] = ['login_expired', 'course_done', 'scroll_down', 'click', 'wait'];
+const ACTIONS: readonly VlmAction[] = ['login_expired', 'course_done', 'exam_done', 'scroll_down', 'click', 'wait'];
 /** 按优先级排列的 box 提取规则，谁先匹配上就用谁（用正则字面量，避免动态构造 RegExp） */
 const BOX_PATTERNS: RegExp[] = [
   // JSON 里的 box 字段（容忍写成 [[x1,y1,x2,y2]]、或者 JSON 只回了半截）

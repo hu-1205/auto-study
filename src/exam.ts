@@ -1,0 +1,698 @@
+/**
+ * 【自测考试模块】
+ *
+ * 视频刷完后，自动完成课程目录里的「自测：测试」：
+ *   进入自测 → AI 逐题作答（视觉模型 + 思考模式）→ 全部答完自动交卷 → 读分数记录；
+ *   分数低于及格线且还有作答次数时自动重做。
+ *
+ * 设计原则与刷课主循环一致：
+ *   - DOM 能精准做的事（点击自测入口、探测题号进度、读分数）用 DOM，0 Token；
+ *   - 看页面决策（选答案、找按钮）用视觉模型，逐题开思考模式提高准确率；
+ *   - 双熔断：进度不变/画面不变提前止损，绝不无限烧 Token。
+ *
+ * 触发方式：
+ *   - npm start 刷完视频后自动进入本模块；
+ *   - npm run exam 单独处理 data/pending-quiz.txt 里的存量课程。
+ */
+import { existsSync, mkdirSync } from 'node:fs';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import type { BrowserContext, Page } from 'playwright';
+import {
+  AUTH_FILE,
+  EXAM_DONE_FILE,
+  PENDING_QUIZ_FILE,
+  LoginExpiredError,
+  ConfigError,
+  loadConfig,
+  type AppConfig,
+} from './config.ts';
+import { logger } from './logger.ts';
+import { DATA_DIR, launchPersistentContext } from './login.ts';
+import { formatPendingQuizLine, tryClickContinueLearning, type DiscoveredCourse } from './discover.ts';
+import {
+  LAST_ACTION_FILE,
+  MAX_EXAM_STREAK,
+  MAX_NAV_STREAK,
+  MAX_SAME_SCREEN_STREAK,
+  getStreakLimit,
+  hashBuffer,
+  inspectVideo,
+  parseList,
+  performAction,
+  snapshot,
+} from './run.ts';
+import { askVlm, FatalError } from './vlm.ts';
+
+// ───────────── 类型与纯函数（便于单元测试） ─────────────
+
+/** 一场自测的最终结果 */
+export interface ExamOutcome {
+  /** done=考试完成（含分数）；no_exam=课程没有自测节点；manual_stop=已答完等人工交卷；blocked=平台阻止（次数用尽/先完成学习等） */
+  status: 'done' | 'no_exam' | 'manual_stop' | 'blocked';
+  /** 最终分数；读不到时为 null */
+  score: number | null;
+  /** 实际作答次数（含首次） */
+  attempts: number;
+  /** 补充说明（如平台弹窗文案、未交卷原因） */
+  note: string;
+}
+
+/** DOM 探测到的答题进度（如 "12/50"） */
+export interface ExamProgress {
+  text: string;
+  current: number;
+  total: number;
+}
+
+/** 从成绩文本里提取 0~100 的分数；提取不到返回 null */
+export function parseScore(text: string): number | null {
+  const normalized = text.replace(/\s+/g, '');
+  const patterns: RegExp[] = [
+    /(?:得分|成绩|分数|score)[:：是]?(\d{1,3})分?/i,
+    /(\d{1,3})分/,
+  ];
+  for (const pattern of patterns) {
+    const match = normalized.match(pattern);
+    if (match) {
+      const n = Number(match[1]);
+      if (Number.isFinite(n) && n >= 0 && n <= 100) return n;
+    }
+  }
+  return null;
+}
+
+/** 是否应该重做考试：分数低于及格线（读不到分数按未过处理）且还有作答次数 */
+export function shouldRetryExam(
+  score: number | null,
+  attemptsMade: number,
+  passScore: number,
+  maxAttempts: number,
+): boolean {
+  if (attemptsMade >= maxAttempts) return false;
+  if (passScore <= 0) return false;
+  return score === null || score < passScore;
+}
+
+/** 从页面文本解析答题进度（如 "第 12/50 题"） */
+export function parseExamProgress(text: string): ExamProgress | null {
+  const match = text.match(/(\d{1,3})\s*\/\s*(\d{1,3})/);
+  if (!match) return null;
+  const current = Number(match[1]);
+  const total = Number(match[2]);
+  if (!Number.isFinite(current) || !Number.isFinite(total)) return null;
+  if (total <= 0 || current < 0 || current > total) return null;
+  return { text: `${current}/${total}`, current, total };
+}
+
+/** 解析 pending-quiz.txt 内容为课程清单（每行 `标题 | URL`，# 注释/空行/坏行忽略） */
+export function parseQuizList(content: string): DiscoveredCourse[] {
+  const courses: DiscoveredCourse[] = [];
+  for (const line of parseList(content)) {
+    const sep = line.indexOf(' | ');
+    if (sep <= 0) continue;
+    const title = line.slice(0, sep).trim();
+    const url = line.slice(sep + 3).trim();
+    if (!/^https?:\/\//i.test(url)) continue;
+    courses.push({ title, url });
+  }
+  return courses;
+}
+
+/** 从 exam-done.txt 内容提取已完成考试的 URL 集合（行格式 `标题 | URL | score=x | ...`） */
+export function parseExamDoneUrls(content: string): Set<string> {
+  const urls = new Set<string>();
+  for (const line of parseList(content)) {
+    const parts = line.split(' | ');
+    const url = parts[1]?.trim() ?? '';
+    if (/^https?:\/\//i.test(url)) urls.add(url);
+  }
+  return urls;
+}
+
+/**
+ * 合并考试队列：本次刚刷完视频的课程优先，再接 pending-quiz.txt 存量；
+ * 按 URL 去重，并剔除已在 exam-done.txt 里的课程。
+ */
+export function mergeExamQueue(
+  fresh: DiscoveredCourse[],
+  pendingContent: string,
+  doneContent: string,
+): DiscoveredCourse[] {
+  const doneUrls = parseExamDoneUrls(doneContent);
+  const seen = new Set<string>();
+  const queue: DiscoveredCourse[] = [];
+  for (const course of [...fresh, ...parseQuizList(pendingContent)]) {
+    if (doneUrls.has(course.url) || seen.has(course.url)) continue;
+    seen.add(course.url);
+    queue.push(course);
+  }
+  return queue;
+}
+
+/** 把一门课程从 pending-quiz.txt 内容里移除；返回新内容与是否真的移除过 */
+export function removeCourseFromQuizList(content: string, url: string): { content: string; removed: boolean } {
+  const lines = content.split(/\r?\n/);
+  const kept = lines.filter(line => line.trim().startsWith('#') || !line.includes(url));
+  return { content: kept.join('\n'), removed: kept.length !== lines.length };
+}
+
+/** 生成 exam-done.txt 的一行记录 */
+export function formatExamDoneLine(course: DiscoveredCourse, score: number | null, attempts: number, note = ''): string {
+  const label = course.title.trim() || '未命名课程';
+  const scoreText = score === null ? 'NA' : String(score);
+  const date = new Date().toISOString().slice(0, 10);
+  return [label, course.url, `score=${scoreText}`, `attempts=${attempts}`, note, date].filter(Boolean).join(' | ');
+}
+
+// ───────────── 给模型的任务说明 ─────────────
+
+/** 任务：在课程目录里找到「自测：测试」节点并进入 */
+export function buildExamNavPrompt(): string {
+  return `【当前情况】这门课的视频已全部看完，现在要完成课程目录里的「自测：测试」。
+【任务】在课程目录里找到「自测：测试」节点并点击进入：
+- 目录一般在页面右侧。找到名字带"自测"的节点 → click 它；只有"测试"两字没有"自测"的谨慎判断，不确定就先不动
+- 如果该节点旁边已显示分数/已完成，或点进去直接显示成绩页 → 返回 exam_done，reason 里写明分数
+- 目录里找不到自测节点：目录能继续滚动 → 返回 scroll_down（box 框住目录区域）；目录全部看完了仍没有 → 返回 exam_done，reason 写"未找到自测节点"
+- 出现提示弹窗（如"请先完成视频学习""无权参加"等）→ 返回 exam_done，reason 里写明弹窗文案
+- 跳过视频小节和调查问卷，不要点它们
+- 页面要求重新登录 → 返回 login_expired
+- 没把握 → 返回 wait`;
+}
+
+/** 任务：答题主循环（每次调用只做一步）。autoSubmit=false 时不交卷，答完即停等人工 */
+export function buildExamAnswerPrompt(autoSubmit: boolean, progress: ExamProgress | null): string {
+  const progressText = progress ? `DOM 探测到答题进度：${progress.text}。` : '';
+  const submitRule = autoSubmit
+    ? `3. 所有题目都已作答（选项都有选中标记，或答题卡里没有未答题）→ click "交卷 / 提交" 按钮
+4. 出现"确认交卷 / 确定提交"对话框 → click "确定"`
+    : `3. 所有题目都已作答 → 返回 exam_done，reason 写"全部作答完成，等待人工检查交卷"（注意：不要点交卷）`;
+  return `【当前情况】你正在"自测：测试"的答题页面上。${progressText}
+【任务】这是医学继续教育课程的随堂自测，由你来作答。观察当前屏幕，只执行一步最该做的操作：
+1. 屏幕上有题目和选项（单选 / 多选 / 判断）：
+   - 认真读题，用你的医学知识选出正确答案；不确定也必须选一个最可能的，绝不能空着
+   - 正确选项还没被选中（没有高亮/对勾）→ click 该选项（点选项的整行文字区域）
+   - 多选题：每轮只点一个"还没选中"的正确选项，其余下一轮再点；已选中的不要重复点
+   - 单选/判断题：想要的选项已选中 → click "下一题 / 继续 / 保存并继续"（单页整卷的考试跳过本条走规则 3）
+2. 是题目列表 / 答题卡（显示所有题号）→ click 题号最靠前的"未作答"题目
+${submitRule}
+5. 出现成绩 / 得分页面（显示本次考试分数）→ 返回 exam_done，reason 里写明分数（如"得分 88 分"）
+6. 页面提示"不可重做 / 次数已用完 / 已交卷无法修改" → 返回 exam_done，reason 写明提示文案
+7. 页面要求重新登录 → 返回 login_expired
+8. 滚动后才能看到更多题目或按钮 → 返回 scroll_down（box 框住题目区域）
+【禁止】不要点"退出 / 返回 / 放弃 / 取消考试"；不要改动已经选中的选项；不要调整浏览器设置。
+【输出格式】照常输出 JSON 决策。`;
+}
+
+// ───────────── 页面辅助 ─────────────
+
+const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+/** 答题/考试相关的点击节奏：比刷课更慢，更接近真人 */
+const EXAM_PACING = { minMs: 2000, maxMs: 5000 };
+
+/** 答题阶段的同屏止损阈值（与刷课主循环的 MAX_SAME_SCREEN_STREAK 同一取值） */
+const EXAM_SAME_SCREEN_LIMIT = MAX_SAME_SCREEN_STREAK;
+
+/** 页面文本看起来像"答题/成绩"页面（用于判断是否已进入自测） */
+const EXAM_PAGE_HINT_PATTERN = /(交卷|答题卡|下一题|上一题|第\s*\d+\s*题|得分|成绩|单选|多选|判断题|正确答案)/;
+
+/**
+ * 0 Token：在课程目录里找「自测」节点并用真实 DOM 事件点击。
+ * 返回 true 表示找到了匹配节点并已点击（点击后页面是否真的进入考试交给上层判断）。
+ */
+export async function tryClickExamNode(page: Page): Promise<boolean> {
+  for (const frame of page.frames()) {
+    try {
+      const clicked = await frame.evaluate(() => {
+        const nodes = Array.from(document.querySelectorAll('a, span, div, li, p, td')).filter(el => {
+          const t = (el.textContent || '').trim();
+          if (!/自测/.test(t) || t.length > 20) return false;
+          if (el.children.length > 2) return false; // 只取接近叶子的节点，避免点到整个章节容器
+          const r = el.getBoundingClientRect();
+          return r.width > 10 && r.height > 8;
+        });
+        // 优先最内层、最小的节点
+        nodes.sort(
+          (a, b) => a.children.length - b.children.length || a.getBoundingClientRect().width - b.getBoundingClientRect().width,
+        );
+        const target = nodes[0] as HTMLElement | undefined;
+        if (!target) return false;
+        target.scrollIntoView({ block: 'center' });
+        target.click();
+        return true;
+      });
+      if (clicked) return true;
+    } catch {
+      // 这个 frame 刚好在跳转 / 销毁，跳过看下一个
+    }
+  }
+  return false;
+}
+
+/** 跨 frame 读页面可见文本（截断到 4000 字符），读取失败返回空串 */
+async function readPageText(page: Page): Promise<string> {
+  let text = '';
+  for (const frame of page.frames()) {
+    try {
+      const t = await frame.evaluate(() => (document.body?.innerText || '').slice(0, 4000));
+      text += `${t}\n`;
+    } catch {
+      // frame 跳转中，跳过
+    }
+  }
+  return text;
+}
+
+/** DOM 探测答题进度（如 "12/50"）；探测不到返回 null */
+export async function probeExamProgress(page: Page): Promise<ExamProgress | null> {
+  return parseExamProgress(await readPageText(page));
+}
+
+/** 页面是否已经像答题/成绩页（点击自测入口后的确认信号） */
+async function looksLikeExamPage(page: Page): Promise<boolean> {
+  return EXAM_PAGE_HINT_PATTERN.test(await readPageText(page));
+}
+
+/** 尽力从成绩页 DOM 里读分数；读不到返回 null */
+export async function readScoreFromPage(page: Page): Promise<number | null> {
+  for (const frame of page.frames()) {
+    try {
+      const text = await frame.evaluate(() => {
+        const els = Array.from(document.querySelectorAll('div, span, p, td, strong, b, h1, h2, h3, h4'));
+        const hits: string[] = [];
+        for (const el of els) {
+          const t = (el.textContent || '').trim();
+          if (t && t.length <= 40 && /\d/.test(t) && /(得分|成绩|分数|score)/i.test(t)) hits.push(t);
+        }
+        return hits.join(' || ');
+      });
+      const score = parseScore(text);
+      if (score !== null) return score;
+    } catch {
+      // frame 跳转中，跳过
+    }
+  }
+  return null;
+}
+
+/**
+ * 跟踪标签页：考试页可能以新标签页打开，自动切换监控目标；被关闭时回退。
+ * 返回一个句柄，内部维护 activePage；用法与 run.ts 的 runCourse 一致。
+ */
+function trackPages(context: BrowserContext, firstPage: Page): {
+  get: () => Page;
+  dispose: () => Promise<void>;
+} {
+  let activePage = firstPage;
+  const openedPages = new Set<Page>([firstPage]);
+  const onNewPage = (newPage: Page) => {
+    openedPages.add(newPage);
+    activePage = newPage;
+    void newPage.waitForLoadState('domcontentloaded', { timeout: 30_000 }).catch(() => {});
+    logger.info('exam_page_switched', '检测到新标签页打开，考试监控已自动切换', { url: newPage.url() });
+  };
+  context.on('page', onNewPage);
+  return {
+    get: () => {
+      if (activePage.isClosed()) {
+        const open = Array.from(openedPages).filter(p => !p.isClosed());
+        if (open.length === 0) throw new Error('考试相关标签页已全部关闭');
+        activePage = open[open.length - 1];
+        logger.info('exam_page_fallback', '原标签页已关闭，回退到剩余标签页', { url: activePage.url() });
+      }
+      return activePage;
+    },
+    dispose: async () => {
+      context.off('page', onNewPage);
+      for (const p of openedPages) await p.close().catch(() => {});
+    },
+  };
+}
+
+// ───────────── 考试执行 ─────────────
+
+/** 进入自测的结果 */
+type EnterExamResult =
+  | { kind: 'entered' }
+  | { kind: 'already_done'; note: string }
+  | { kind: 'no_exam'; note: string }
+  | { kind: 'blocked'; note: string };
+
+/**
+ * 进入自测：先 0 Token 用 DOM 点击「自测」节点，点击后页面不像考试页时再用 VLM 导航循环。
+ */
+async function enterExam(context: BrowserContext, tracker: ReturnType<typeof trackPages>): Promise<EnterExamResult> {
+  let page = tracker.get();
+  await tryClickExamNode(page);
+  await sleep(2_500);
+  page = tracker.get();
+
+  if (await looksLikeExamPage(page)) return { kind: 'entered' };
+
+  // VLM 导航循环（exam_nav 模式，不开思考模式——只是找入口，不需要解题）
+  let streak = 0;
+  while (streak < getStreakLimit('exam_nav')) {
+    const shot = await snapshot(page);
+    if (!shot) throw new Error('考试导航时截图失败（页面可能已关闭或崩溃）');
+    const decision = await askVlm(shot.toString('base64'), buildExamNavPrompt(), false);
+    logger.info('exam_nav_decision', `[AI·导航] ${decision.action}：${decision.reason}`, {
+      action: decision.action,
+      reason: decision.reason,
+      vlmStreak: streak,
+    });
+
+    switch (decision.action) {
+      case 'login_expired':
+        throw new LoginExpiredError('考试导航时检测到登录态已失效');
+      case 'exam_done': {
+        const reason = decision.reason;
+        if (/未找到|没有.*自测|找不到/.test(reason)) return { kind: 'no_exam', note: reason };
+        if (/请先|先完成|无权|不允许|次数已用完|不可重做/.test(reason)) return { kind: 'blocked', note: reason };
+        return { kind: 'already_done', note: reason };
+      }
+      case 'wait':
+        await sleep(5_000);
+        break;
+      case 'click':
+      case 'scroll_down': {
+        await performAction(page, decision);
+        await sleep(3_000);
+        page = tracker.get();
+        if (await looksLikeExamPage(page)) return { kind: 'entered' };
+        break;
+      }
+      case 'course_done':
+        // 导航阶段不该出现：目录里视频都完成了，但没找到自测
+        return { kind: 'no_exam', note: decision.reason };
+    }
+    streak++;
+  }
+  return { kind: 'blocked', note: `自测导航连续 ${MAX_NAV_STREAK} 轮仍未进入考试页（截图：${LAST_ACTION_FILE}）` };
+}
+
+/** 一次作答尝试的结果 */
+type AttemptResult =
+  | { kind: 'submitted'; score: number | null }
+  | { kind: 'manual_stop'; note: string }
+  | { kind: 'blocked'; note: string };
+
+/**
+ * 答题主循环：逐题作答 → （autoSubmit 时）交卷 → 确认 → 成绩页。
+ * 熔断：进度/URL 变化会重置连续计数；画面连续无变化提前止损。
+ */
+async function attemptExam(
+  tracker: ReturnType<typeof trackPages>,
+  config: AppConfig,
+): Promise<AttemptResult> {
+  let page = tracker.get();
+  let streak = 0;
+  let lastShotHash = '';
+  let sameScreenStreak = 0;
+  let lastSignature = '';
+
+  while (streak < getStreakLimit('exam')) {
+    page = tracker.get();
+    const progress = await probeExamProgress(page);
+    // 卡点指纹：题号进度或 URL 变了 = 在推进，熔断计数清零
+    const signature = `${page.url()}|${progress?.text ?? ''}`;
+    if (signature !== lastSignature) {
+      streak = 0;
+      lastSignature = signature;
+    }
+
+    const shot = await snapshot(page);
+    if (!shot) throw new Error('考试作答时截图失败（页面可能已关闭或崩溃）');
+
+    // 同屏止损：连续多次操作后画面字节完全未变，提前熔断省 Token
+    const shotHash = hashBuffer(shot);
+    if (shotHash === lastShotHash) {
+      sameScreenStreak++;
+    } else {
+      lastShotHash = shotHash;
+      sameScreenStreak = 1;
+    }
+    if (sameScreenStreak > EXAM_SAME_SCREEN_LIMIT) {
+      return { kind: 'blocked', note: `画面已连续多轮操作无任何变化，提前止损（截图：${LAST_ACTION_FILE}）` };
+    }
+
+    const decision = await askVlm(shot.toString('base64'), buildExamAnswerPrompt(config.examAutoSubmit, progress), true);
+    logger.info(
+      'exam_decision',
+      `[AI·答题] ${decision.action}：${decision.reason}`,
+      { action: decision.action, reason: decision.reason, point: decision.point, progress: progress?.text, vlmStreak: streak },
+    );
+
+    switch (decision.action) {
+      case 'login_expired':
+        throw new LoginExpiredError('考试作答时检测到登录态已失效');
+      case 'exam_done': {
+        const reason = decision.reason;
+        const domScore = await readScoreFromPage(page);
+        const score = domScore ?? parseScore(reason);
+        if (!config.examAutoSubmit && /等待人工|人工检查|作答完成/.test(reason)) {
+          return { kind: 'manual_stop', note: reason };
+        }
+        if (/次数已用完|不可重做|无法重做|不能重做/.test(reason) && score === null) {
+          return { kind: 'blocked', note: reason };
+        }
+        return { kind: 'submitted', score };
+      }
+      case 'wait':
+        await sleep(5_000);
+        break;
+      case 'click':
+      case 'scroll_down':
+        await performAction(page, decision, EXAM_PACING);
+        await sleep(2_000); // 给页面切换/选项高亮一点时间
+        break;
+      case 'course_done':
+        // 答题阶段不该出现：把 course_done 当作 exam_done 处理兜底
+        {
+          const reason = decision.reason;
+          const score = (await readScoreFromPage(page)) ?? parseScore(reason);
+          return { kind: 'submitted', score };
+        }
+    }
+    streak++;
+  }
+  return { kind: 'blocked', note: `考试作答连续 ${getStreakLimit('exam')} 轮仍未交卷（截图：${LAST_ACTION_FILE}）` };
+}
+
+// 答题阶段的同屏止损阈值（与刷课的 MAX_SAME_SCREEN_STREAK 同值，但考试模块自持一份避免额外导出）
+const MAX_EXAM_STREAK_SAME_SCREEN_LIMIT = 4;
+
+/**
+ * 完成一门课的自测考试（含低分重做）。
+ *
+ * 流程：打开课程页 → 进入自测 → 逐题作答交卷 → 读分数 → 低于及格线且有次数则重做。
+ */
+export async function runExamForCourse(
+  context: BrowserContext,
+  course: DiscoveredCourse,
+  config: AppConfig,
+): Promise<ExamOutcome> {
+  const firstPage = await context.newPage();
+  const tracker = trackPages(context, firstPage);
+  try {
+    await firstPage.goto(course.url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
+    await sleep(2_000);
+    // 课程详情页没有视频：优先用 DOM 精准点击“继续学习”进学习页（0 Token）
+    if (!(await inspectVideo(tracker.get())).found) {
+      await tryClickContinueLearning(tracker.get());
+      await sleep(3_000);
+    }
+
+    let bestScore: number | null = null;
+    let attemptsMade = 0;
+    let lastNote = '';
+
+    for (let attempt = 1; attempt <= config.examMaxAttempts; attempt++) {
+      const enter = await enterExam(context, tracker);
+      if (enter.kind === 'no_exam') {
+        return { status: 'no_exam', score: null, attempts: attemptsMade, note: enter.note };
+      }
+      if (enter.kind === 'blocked') {
+        // 一次都没作答过就被阻止：留着下次再试，不算完成
+        if (attemptsMade === 0) return { status: 'blocked', score: null, attempts: 0, note: enter.note };
+        break; // 已作答过（如重进提示次数用完）：按已有成绩收尾
+      }
+      if (enter.kind === 'already_done' && attemptsMade === 0) {
+        // 首次进入就显示已有成绩：直接记录，不再作答
+        return { status: 'done', score: parseScore(enter.note), attempts: 0, note: enter.note };
+      }
+      // entered / or already_done after own attempts → 继续本次作答
+
+      logger.info('exam_attempt_start', `开始第 ${attempt} 次作答（最多 ${config.examMaxAttempts} 次）`, {
+        title: course.title,
+        url: course.url,
+        attempt,
+      });
+      const result = await attemptExam(tracker, config);
+      attemptsMade = attempt;
+
+      if (result.kind === 'manual_stop') {
+        return { status: 'manual_stop', score: bestScore, attempts: attempt, note: result.note };
+      }
+      if (result.kind === 'blocked') {
+        lastNote = result.note;
+        if (attemptsMade === 0) return { status: 'blocked', score: null, attempts: 0, note: result.note };
+        break;
+      }
+
+      // submitted：记录本次分数，判断是否重做
+      const score = result.score;
+      if (score !== null && (bestScore === null || score > bestScore)) bestScore = score;
+      logger.info('exam_submitted', `第 ${attempt} 次作答完成，分数：${score ?? '读不到'}`, {
+        title: course.title,
+        score,
+        attempt,
+      });
+
+      if (!shouldRetryExam(score, attempt, config.examPassScore, config.examMaxAttempts)) {
+        return { status: 'done', score: bestScore, attempts: attempt, note: '' };
+      }
+      logger.warn(
+        'exam_retry',
+        `分数 ${score ?? '读不到'} 低于及格线 ${config.examPassScore}，准备重做（第 ${attempt + 1} / ${config.examMaxAttempts} 次）`,
+        { title: course.title, score, passScore: config.examPassScore },
+      );
+    }
+
+    // 循环耗尽或重进被阻止：按已有最好成绩收尾
+    return {
+      status: 'done',
+      score: bestScore,
+      attempts: attemptsMade,
+      note: lastNote || (bestScore === null ? '交卷后未能读取分数' : ''),
+    };
+  } finally {
+    await tracker.dispose();
+  }
+}
+
+// ───────────── 批量执行与文件记录 ─────────────
+
+/** 批量考试的结果（供调用方汇总打印） */
+export interface ExamRunSummary {
+  course: DiscoveredCourse;
+  outcome: ExamOutcome;
+}
+
+/**
+ * 自动考试入口：合并"本次刷完的课程 + pending-quiz.txt 存量"，逐门考试；
+ * 完成的写入 exam-done.txt 并从 pending-quiz.txt 移除；login 过期等整体错误向上抛。
+ */
+export async function runExamsAfterCourses(
+  context: BrowserContext,
+  freshCourses: DiscoveredCourse[],
+  config: AppConfig,
+): Promise<ExamRunSummary[]> {
+  const pendingContent = await readFile(PENDING_QUIZ_FILE, 'utf8').catch(() => '');
+  const doneContent = await readFile(EXAM_DONE_FILE, 'utf8').catch(() => '');
+  const queue = mergeExamQueue(freshCourses, pendingContent, doneContent);
+
+  if (queue.length === 0) {
+    logger.info('exam_queue_empty', '没有待完成的自测考试');
+    return [];
+  }
+  logger.info('exam_queue_start', `开始自动考试，共 ${queue.length} 门待考课程`, {
+    total: queue.length,
+    autoSubmit: config.examAutoSubmit,
+    passScore: config.examPassScore,
+    maxAttempts: config.examMaxAttempts,
+  });
+
+  const summaries: ExamRunSummary[] = [];
+  for (const [index, course] of queue.entries()) {
+    const label = course.title ? `${course.title} (${course.url})` : course.url;
+    logger.info('exam_course_start', `===== 第 ${index + 1} / ${queue.length} 门自测：${label} =====`, {
+      index: index + 1,
+      total: queue.length,
+      title: course.title,
+      url: course.url,
+    });
+    try {
+      const outcome = await runExamForCourse(context, course, config);
+      summaries.push({ course, outcome });
+      await recordExamResult(course, outcome);
+
+      const scoreText = outcome.score === null ? '分数读不到' : `${outcome.score} 分`;
+      const statusText: Record<ExamOutcome['status'], string> = {
+        done: '考试完成',
+        no_exam: '没有找到自测节点',
+        manual_stop: '已答完，等待人工检查交卷',
+        blocked: '被平台阻止，稍后需重试',
+      };
+      const logFn = outcome.status === 'done' || outcome.status === 'no_exam' ? logger.info.bind(logger) : logger.warn.bind(logger);
+      logFn(
+        'exam_course_result',
+        `自测结果：${statusText[outcome.status]}（${scoreText}，作答 ${outcome.attempts} 次）${outcome.note ? `。${outcome.note}` : ''}`,
+        { title: course.title, url: course.url, status: outcome.status, score: outcome.score, attempts: outcome.attempts },
+      );
+    } catch (err) {
+      if (err instanceof LoginExpiredError || err instanceof ConfigError || err instanceof FatalError) {
+        throw err; // 需要整体停止（登录失效 / 配置错误 / API Key 问题）
+      }
+      logger.warn('exam_course_error', `这门课考试出错，跳过（保持待考状态，下次运行会重试）：${(err as Error).message}`, {
+        title: course.title,
+        url: course.url,
+      });
+    }
+  }
+  return summaries;
+}
+
+/** 把考试结果写入 exam-done.txt，并从 pending-quiz.txt 移除（仅 done / no_exam 两种终态） */
+async function recordExamResult(course: DiscoveredCourse, outcome: ExamOutcome): Promise<void> {
+  if (outcome.status !== 'done' && outcome.status !== 'no_exam') return;
+  const note = outcome.status === 'no_exam' ? 'no-exam' : outcome.note;
+  await appendFile(EXAM_DONE_FILE, `${formatExamDoneLine(course, outcome.score, outcome.attempts, note)}\n`);
+  const pendingContent = await readFile(PENDING_QUIZ_FILE, 'utf8').catch(() => '');
+  const { content, removed } = removeCourseFromQuizList(pendingContent, course.url);
+  if (removed) await writeFile(PENDING_QUIZ_FILE, content, 'utf8');
+}
+
+// ───────────── 独立运行入口（npm run exam） ─────────────
+
+async function runExamCli(): Promise<void> {
+  const config = loadConfig({ requireApiKey: true });
+  logger.configure({ level: config.logLevel, format: config.logFormat, filePath: config.logFile });
+
+  if (!existsSync(AUTH_FILE)) {
+    throw new Error(`找不到登录态文件 ${AUTH_FILE}，请先执行 npm run login 登录一次。`);
+  }
+  mkdirSync(DATA_DIR, { recursive: true });
+
+  const context = await launchPersistentContext({
+    headless: config.headless,
+    executablePath: config.chromeExecutablePath,
+    injectAntiSwitch: true,
+    withAuth: true,
+  });
+  try {
+    const pendingContent = await readFile(PENDING_QUIZ_FILE, 'utf8').catch(() => '');
+    const queue = mergeExamQueue([], pendingContent, await readFile(EXAM_DONE_FILE, 'utf8').catch(() => ''));
+    if (queue.length === 0) {
+      logger.info('exam_cli_empty', 'data/pending-quiz.txt 里没有待考课程');
+      console.log('\ndata/pending-quiz.txt 里没有待考课程。刷完视频的课程会自动进入考试，无需手动运行本命令。');
+      return;
+    }
+    const summaries = await runExamsAfterCourses(context, [], config);
+    console.log(`\n===== 自测考试完成：${summaries.length} 门 =====`);
+    for (const { course, outcome } of summaries) {
+      const scoreText = outcome.score === null ? '分数读不到' : `${outcome.score} 分`;
+      console.log(`  - [${outcome.status}] ${formatPendingQuizLine(course)}：${scoreText}（作答 ${outcome.attempts} 次）`);
+    }
+  } finally {
+    await context.close().catch(() => {});
+  }
+}
+
+// 只有"直接运行本文件"（npm run exam）时才执行；被 run.ts import 时不会执行。
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  runExamCli().catch(err => {
+    logger.error('exam_fatal', (err as Error).message);
+    process.exitCode = 1;
+  });
+}
