@@ -11,6 +11,7 @@ import {
   parseScore,
   removeCourseFromQuizList,
   shouldRetryExam,
+  shouldVetoExamSubmit,
 } from '../src/exam.ts';
 
 describe('exam helpers', () => {
@@ -64,16 +65,36 @@ describe('exam helpers', () => {
     assert.deepEqual([...urls], ['https://a.com/x', 'https://b.com/y']);
   });
 
-  it('removes a course line from the pending list while keeping comments', () => {
-    const content = '# 头注释\n课程A | https://a.com/x\n课程B | https://b.com/y\n';
+  it('removes a course line from the pending list while keeping comments and avoiding prefix collisions', () => {
+    const content = '# 头注释\n课程A | https://a.com/x\n课程A2 | https://a.com/x1\n课程B | https://b.com/y\n';
     const { content: next, removed } = removeCourseFromQuizList(content, 'https://a.com/x');
     assert.equal(removed, true);
-    assert.equal(next.includes('a.com'), false);
+    assert.equal(next.includes('课程A | https://a.com/x'), false);
+    assert.equal(next.includes('https://a.com/x1'), true);
     assert.equal(next.includes('b.com'), true);
     assert.equal(next.includes('# 头注释'), true);
 
     const again = removeCourseFromQuizList(next, 'https://a.com/x');
     assert.equal(again.removed, false);
+  });
+
+  it('vetoes premature submit based on answered/total stats, with selection-count fallback', () => {
+    // 有答题统计时按"已答 < 总题数"拦截（实跑踩过的坑：答完 15 个勾选仍被当成没答完）
+    assert.equal(shouldVetoExamSubmit({ answered: 2, total: 10 }, null, '点击交卷按钮'), true);
+    assert.equal(shouldVetoExamSubmit({ answered: 5, total: 10 }, 15, '点击交卷'), true);
+    assert.equal(shouldVetoExamSubmit({ answered: 10, total: 10 }, 15, '点击交卷'), false);
+
+    // 小卷子（例如只有 3 题）：答完 3 题允许交卷，少于 3 题仍拦截
+    assert.equal(shouldVetoExamSubmit({ answered: 3, total: 3 }, null, '点击交卷'), false);
+    assert.equal(shouldVetoExamSubmit({ answered: 2, total: 3 }, null, '点击交卷'), true);
+
+    // 统计不可用时退回勾选数兜底：几乎空白卷不许交
+    assert.equal(shouldVetoExamSubmit(null, 4, '点击提交试卷'), true);
+    assert.equal(shouldVetoExamSubmit(null, 12, '点击交卷'), false);
+
+    // 非交卷点击或完全无法探测 -> 不拦截
+    assert.equal(shouldVetoExamSubmit({ answered: 1, total: 10 }, null, '选择选项A'), false);
+    assert.equal(shouldVetoExamSubmit(null, null, '点击交卷'), false);
   });
 
   it('formats exam-done line with scores, attempts and date', () => {
@@ -119,10 +140,14 @@ describe('exam helpers', () => {
     // 误触交卷确认框时要点取消
     assert.match(manual, /取消 \/ 关闭/);
 
-    // DOM 勾选数注入 + 交卷红线
-    const withStats = buildExamAnswerPrompt(true, null, 3);
-    assert.match(withStats, /已勾选 3 个选项/);
+    // DOM 答题统计注入 + 交卷红线
+    const withStats = buildExamAnswerPrompt(true, null, { answered: 3, total: 10 });
+    assert.match(withStats, /已答 3 \/ 共 10 题/);
+    assert.match(withStats, /还有未答题/);
     assert.match(withStats, /交卷红线/);
+
+    const withFullStats = buildExamAnswerPrompt(true, null, { answered: 10, total: 10 });
+    assert.match(withFullStats, /已全部作答/);
   });
 
   it('builds nav prompt describing exam entry rules', () => {

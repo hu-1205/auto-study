@@ -40,7 +40,6 @@ import {
 } from './discover.ts';
 import {
   LAST_ACTION_FILE,
-  MAX_EXAM_STREAK,
   MAX_NAV_STREAK,
   MAX_SAME_SCREEN_STREAK,
   getStreakLimit,
@@ -49,7 +48,7 @@ import {
   parseList,
   performAction,
   snapshot,
-} from './run.ts';
+} from './shared.ts';
 import { askVlm, FatalError } from './vlm.ts';
 
 // ───────────── 类型与纯函数（便于单元测试） ─────────────
@@ -167,10 +166,35 @@ export function mergeExamQueue(
   return queue;
 }
 
-/** 把一门课程从 pending-quiz.txt 内容里移除；返回新内容与是否真的移除过 */
+/**
+ * 提交保护：判断本次"交卷/提交"点击是否疑似未答完误触，应予拦截。
+ * - 若已知总题数（progress.total > 0），至少需勾选 min(5, total) 项（兼容少于 5 题的小型自测）；
+ * - 若未知总题数，默认至少需勾选 5 项，防止空白卷直接交卷。
+ */
+export function shouldVetoExamSubmit(
+  stats: ExamAnswerStats | null,
+  selections: number | null,
+  reason: string,
+): boolean {
+  if (!/交卷|提交/.test(reason)) return false;
+  // 答题统计未达"全部作答"→ 一定还有未答题
+  if (stats !== null && stats.answered < stats.total) return true;
+  // 统计不可用（DOM 里没有分组信息）时退回勾选数兜底：空白卷/几乎空白卷不许交
+  if (stats === null && selections !== null && selections < 5) return true;
+  return false;
+}
+
+/** 把一门课程从 pending-quiz.txt 内容里移除；按 URL 精确匹配，避免前缀误删 */
 export function removeCourseFromQuizList(content: string, url: string): { content: string; removed: boolean } {
+  const targetUrl = url.trim();
   const lines = content.split(/\r?\n/);
-  const kept = lines.filter(line => line.trim().startsWith('#') || !line.includes(url));
+  const kept = lines.filter(line => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) return true;
+    const sep = trimmed.indexOf(' | ');
+    const lineUrl = sep >= 0 ? trimmed.slice(sep + 3).trim() : trimmed;
+    return lineUrl !== targetUrl;
+  });
   return { content: kept.join('\n'), removed: kept.length !== lines.length };
 }
 
@@ -217,20 +241,19 @@ export function buildExamNavPrompt(ordinal = 0, redoHint = false): string {
 }
 
 /** 任务：答题主循环（每次调用只做一步）。autoSubmit=false 时不交卷，答完即停等人工 */
-export function buildExamAnswerPrompt(autoSubmit: boolean, progress: ExamProgress | null, answered: number | null = null): string {
+export function buildExamAnswerPrompt(autoSubmit: boolean, progress: ExamProgress | null, stats: ExamAnswerStats | null = null): string {
   const progressText = progress ? `DOM 探测到答题进度：${progress.text}。` : '';
-  const answeredText =
-    answered !== null
-      ? `DOM 探测到当前已勾选 ${answered} 个选项（勾选数明显少于题目总数说明还有未答题）。`
-      : '';
+  const statsText = stats
+    ? `DOM 答题统计：已答 ${stats.answered} / 共 ${stats.total} 题${stats.answered >= stats.total ? '（已全部作答）' : '（还有未答题）'}。`
+    : '';
   const submitRule = autoSubmit
     ? `3. 所有题目都已作答（选项都有选中标记，或答题卡里没有未答题）→ click "交卷 / 提交" 按钮
 4. 出现"确认交卷 / 确定提交"对话框 → click "确定"`
     : `3. 所有题目都已作答 → 返回 exam_done，reason 写"全部作答完成，等待人工检查交卷"（注意：不要点交卷）
 4. 如果已经弹出"确定要交卷吗"之类的确认框（说明误点了交卷）→ click "取消 / 关闭"按钮取消交卷，然后返回 exam_done 并在 reason 里说明"已取消误触的交卷，等待人工检查交卷"`;
-  return `【当前情况】你正在"自测：测试"的答题页面上。${progressText}${answeredText}
+  return `【当前情况】你正在"自测：测试"的答题页面上。${progressText}${statsText}
 【任务】这是医学继续教育课程的随堂自测，由你来作答。观察当前屏幕，只执行一步最该做的操作：
-【交卷红线】DOM 显示的勾选数明显少于题目总数、或答题卡上还有未答/灰色题号时，绝不点击"交卷/提交"——宁可多滚动检查一遍，也绝不能交白卷。
+【交卷红线】只有当 DOM 答题统计显示"已答 = 共 N 题（已全部作答）"、且答题卡上没有灰色/未答题号时，才允许点击"交卷/提交"；统计未达全部作答时绝不交卷，去把没答的题找出来答掉。多选题要把应选的选项都勾上再算答完。
 0. 先清障 / 进入考试：
    - 有浮层/弹窗挡住页面（"欢迎回来…点击下方按钮继续学习"引导面板、"学习助手"、公告等）→ 先 click 它右上角的关闭按钮（× / 关闭）
    - 当前还是测试说明页（显示 开放时间/作答时长/通过分数/题目构成 等，还没有题目）→ click "开始考试 / 开始测试 / 继续学习"按钮进入答题
@@ -400,6 +423,46 @@ export async function probeSelectionCount(page: Page): Promise<number | null> {
     }
   }
   return hasInputs ? checked : null;
+}
+
+/** 答题卡级统计：已答/总题数（按选项控件分组计数，多选题任一选项勾上即算该题已答） */
+export interface ExamAnswerStats {
+  answered: number;
+  total: number;
+}
+
+/**
+ * DOM 答题统计：把单选/复选控件按题目分组（同 name/id 视为同一题），统计已答题数与总题数。
+ * 页面上没有选项控件（不在答题页）时返回 null。
+ */
+export async function probeAnswerStats(page: Page): Promise<ExamAnswerStats | null> {
+  let answered = 0;
+  let total = 0;
+  let hasInputs = false;
+  for (const frame of page.frames()) {
+    try {
+      const stats = await frame.evaluate(() => {
+        const groups = new Map<string, boolean>();
+        for (const input of document.querySelectorAll('input[type="radio"], input[type="checkbox"]')) {
+          const el = input as HTMLInputElement;
+          const key = el.name || el.id;
+          if (!key) continue;
+          groups.set(key, groups.get(key) === true || el.checked);
+        }
+        return {
+          total: groups.size,
+          answered: Array.from(groups.values()).filter(Boolean).length,
+          inputs: document.querySelectorAll('input[type="radio"], input[type="checkbox"]').length,
+        };
+      });
+      total += stats.total;
+      answered += stats.answered;
+      if (stats.inputs > 0) hasInputs = true;
+    } catch {
+      // frame 跳转中，跳过
+    }
+  }
+  return hasInputs && total > 0 ? { answered, total } : null;
 }
 
 /** 尽力从成绩页 DOM 里读分数；读不到返回 null */
@@ -586,9 +649,10 @@ async function attemptExam(
   while (streak < getStreakLimit('exam')) {
     page = tracker.get();
     const progress = await probeExamProgress(page);
-    const answered = await probeSelectionCount(page);
-    // 卡点指纹：题号进度 / URL / 勾选数变了 = 在推进，熔断计数清零
-    const signature = `${page.url()}|${progress?.text ?? ''}|${answered ?? ''}`;
+    const stats = await probeAnswerStats(page);
+    const selections = await probeSelectionCount(page);
+    // 卡点指纹：题号进度 / URL / 答题统计变了 = 在推进，熔断计数清零
+    const signature = `${page.url()}|${progress?.text ?? ''}|${stats ? `${stats.answered}/${stats.total}` : ''}`;
     if (signature !== lastSignature) {
       streak = 0;
       lastSignature = signature;
@@ -611,7 +675,7 @@ async function attemptExam(
 
     const decision = await askVlm(
       shot.toString('base64'),
-      buildExamAnswerPrompt(config.examAutoSubmit, progress, answered),
+      buildExamAnswerPrompt(config.examAutoSubmit, progress, stats),
       true,
     );
     logger.info(
@@ -652,14 +716,16 @@ async function attemptExam(
         await sleep(2_000); // 给页面切换/选项高亮一点时间
         break;
       case 'click': {
-        // 提交保护：勾选数过少（对照 10 题卷，正常答完至少 10 个勾选）却要点"交卷/提交"，
-        // 一律拦截——实跑踩过的坑：模型把空白卷误判成"全部已答"就交卷，得了 20 分
-        if (answered !== null && answered < 5 && /交卷|提交/.test(decision.reason)) {
-          logger.warn('exam_submit_veto', `选项仅勾选 ${answered} 个，拦截疑似误判的交卷点击：${decision.reason}`, {
-            answered,
+        // 提交保护：答题统计未达"全部作答"却要点"交卷/提交"时拦截——
+        // 实跑踩过的坑：空白卷被判"全部已答"交卷得 20 分；只报勾选数不报总数又导致答完后死循环滚动
+        if (shouldVetoExamSubmit(stats, selections, decision.reason)) {
+          logger.warn('exam_submit_veto', `未答完（已答 ${stats ? `${stats.answered}/${stats.total}` : '?'} 题），拦截交卷点击：${decision.reason}`, {
+            answered: stats?.answered,
+            total: stats?.total,
+            selections,
             reason: decision.reason,
           });
-          // 拦截不算"画面无变化"：重置同屏计数，给模型机会按提示词里的勾选数线索去答剩下的题
+          // 拦截不算"画面无变化"：重置同屏计数，给模型机会按提示词里的统计线索去答剩下的题
           sameScreenStreak = 1;
           await sleep(5_000);
           break;
@@ -680,9 +746,6 @@ async function attemptExam(
   }
   return { kind: 'blocked', note: `考试作答连续 ${getStreakLimit('exam')} 轮仍未交卷（截图：${LAST_ACTION_FILE}）` };
 }
-
-// 答题阶段的同屏止损阈值（与刷课的 MAX_SAME_SCREEN_STREAK 同值，但考试模块自持一份避免额外导出）
-const MAX_EXAM_STREAK_SAME_SCREEN_LIMIT = 4;
 
 /** 单门课最多循环处理的自测个数（防御目录异常导致的死循环；截图里见过 8 个的课） */
 const MAX_TESTS_PER_COURSE = 30;

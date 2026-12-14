@@ -86,6 +86,7 @@ npm run login
 | `EXAM_AUTO_SUBMIT` | 否 | `true` | 自测交卷方式：`true` 答完自动交卷；`false` 答完停下等人工检查交卷（首跑建议） |
 | `EXAM_PASS_SCORE` | 否 | `60` | 自测及格线，低于该分数且还有作答次数时自动重做；`0` = 不重做 |
 | `EXAM_MAX_ATTEMPTS` | 否 | `2` | 单个自测最多作答次数（含首次），1~5；注意平台本身也可能限制考试次数 |
+| `SKIP_COURSES` | 否 | 空 | 跳过课程关键词（逗号分隔），命中标题或 URL 即跳过；手动 `courses.txt` 模式下需填 URL 片段/`courseId` |
 | `LOG_LEVEL` | 否 | `info` | 日志级别：`debug` / `info` / `warn` / `error` |
 | `LOG_FORMAT` | 否 | `pretty` | 终端日志格式：`pretty`（人类可读）或 `json`（结构化单行 JSON） |
 | `LOG_FILE` | 否 | `data/run.jsonl` | 结构化 JSONL 日志落盘路径，设为 `false` 可关闭文件日志 |
@@ -104,10 +105,12 @@ auto-study/
 │   ├── login.ts        # Chrome 启动封装、防切屏脚本注入与登录态采集
 │   ├── vlm.ts          # 智谱视觉模型客户端与多层兜底坐标解析器
 │   ├── discover.ts     # 自动发现“我的课程 → 未完成”（翻页、DOM 精准点击）
+│   ├── shared.ts       # 浏览器交互与状态机共享工具（截图、点击、视频探测、熔断常量）
 │   ├── exam.ts         # 自动考试：逐个完成各讲次的「自测：测试」（答题/交卷/低分重做）
 │   └── run.ts          # 主状态机循环、视频探测、新标签页跟随与两级熔断
 ├── test/
 │   ├── config.test.ts  # 配置校验单元测试
+│   ├── discover.test.ts # 课程发现纯函数单元测试
 │   ├── logger.test.ts  # 日志格式、级别过滤与脱敏测试
 │   ├── vlm.test.ts     # 视觉模型输出与坐标防呆解析测试
 │   ├── exam.test.ts    # 考试纯函数（分数解析、清单合并、提示词）测试

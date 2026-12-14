@@ -10,7 +10,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { chromium, type Browser, type BrowserContext } from 'playwright';
+import { chromium, type BrowserContext } from 'playwright';
 import { AUTH_FILE, DATA_DIR, PROFILE_DIR, ROOT, ensureEnvLoaded, loadConfig } from './config.ts';
 import { logger } from './logger.ts';
 
@@ -38,28 +38,26 @@ const CHROME_ARGS = [
 ];
 
 /**
- * 启动系统里安装的官方 Chrome。
- * 注意不能用 Playwright 自带的 Chromium：它是开源版，没有 H.264 解码器，课程视频会黑屏。
- *
- * @param headless       是否无头（不显示窗口）
- * @param executablePath 可选的 Chrome 可执行文件路径
+ * 仅把当前上下文的 Cookie 写回 data/auth.json（保留已有 origins）。
+ * 相比 context.storageState()，不会为了采集跨域 iframe 的 localStorage 而临时新建/关闭标签页，
+ * 避免在运行中触发 context.on('page') 或导致有头窗口闪屏。
  */
-export async function launchChrome(
-  headless = isHeadless(),
-  executablePath = process.env.CHROME_EXECUTABLE_PATH?.trim() || '',
-): Promise<Browser> {
+export async function saveAuthCookies(context: BrowserContext): Promise<void> {
   try {
-    return await chromium.launch({
-      headless,
-      // 二选一：.env 里指定了 chrome.exe 路径就用它；否则用 channel 让 Playwright 自动去找官方 Chrome
-      ...(executablePath ? { executablePath } : { channel: 'chrome' }),
-      args: CHROME_ARGS,
-    });
-  } catch (err) {
-    throw new Error(
-      `启动 Chrome 失败：${(err as Error).message}\n` +
-        '请确认电脑上安装了官方 Google Chrome；如果它装在非默认位置，请在 .env 里填写 CHROME_EXECUTABLE_PATH。',
-    );
+    const cookies = await context.cookies();
+    let origins: unknown[] = [];
+    if (existsSync(AUTH_FILE)) {
+      try {
+        const prev = JSON.parse(readFileSync(AUTH_FILE, 'utf8')) as { origins?: unknown[] };
+        if (Array.isArray(prev.origins)) origins = prev.origins;
+      } catch {
+        // 旧文件损坏时直接重建
+      }
+    }
+    mkdirSync(DATA_DIR, { recursive: true });
+    writeFileSync(AUTH_FILE, JSON.stringify({ cookies, origins }, null, 2), 'utf8');
+  } catch {
+    // 写入失败不影响主流程
   }
 }
 
@@ -154,28 +152,6 @@ const ANTI_SWITCH_SCRIPT = `
     }
   })();
 `;
-
-/**
- * 新建一个 BrowserContext（可以理解成"一个独立的隐身窗口会话"，不同 context 之间 Cookie 互不干扰）。
- *
- * @param withAuth 是否带上 data/auth.json 里的登录态
- */
-export async function createContext(
-  browser: Browser,
-  withAuth: boolean,
-  options: { injectAntiSwitch?: boolean } = {},
-): Promise<BrowserContext> {
-  const { injectAntiSwitch = true } = options;
-  const context = await browser.newContext({
-    viewport: VIEWPORT,        // 视口锁死 1280x800
-    deviceScaleFactor: 1,      // 1 个 CSS 像素 = 1 个截图像素，模型给的坐标才能直接点
-    ...(withAuth ? { storageState: AUTH_FILE } : {}),
-  });
-  if (injectAntiSwitch) {
-    await context.addInitScript({ content: ANTI_SWITCH_SCRIPT });
-  }
-  return context;
-}
 
 // ───────────── 登录流程 ─────────────
 

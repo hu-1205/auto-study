@@ -8,9 +8,8 @@
  *
  * 运行：npm start
  */
-import { createHash, randomInt } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { appendFile, mkdir, readFile, readdir, unlink, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type { BrowserContext, Page } from 'playwright';
@@ -28,34 +27,58 @@ import {
   tryClickContinueLearning,
   type DiscoveredCourse,
 } from './discover.ts';
+import { runExamsAfterCourses } from './exam.ts';
 import { logger } from './logger.ts';
 import {
   AUTH_FILE,
   DATA_DIR,
   ROOT,
   VIEWPORT,
-  isHeadless,
   launchPersistentContext,
+  saveAuthCookies,
 } from './login.ts';
-import { FatalError, askVlm, type VlmDecision } from './vlm.ts';
+import {
+  LAST_ACTION_FILE,
+  MAX_EXAM_STREAK,
+  MAX_NAV_STREAK,
+  MAX_QUIZ_STREAK,
+  MAX_SAME_SCREEN_STREAK,
+  MAX_VLM_STREAK,
+  getStreakLimit,
+  hashBuffer,
+  inspectVideo,
+  parseList,
+  performAction,
+  snapshot,
+  type VideoState,
+  type VlmTaskMode,
+} from './shared.ts';
+import { FatalError, askVlm } from './vlm.ts';
+
+export {
+  LAST_ACTION_FILE,
+  MAX_EXAM_STREAK,
+  MAX_NAV_STREAK,
+  MAX_QUIZ_STREAK,
+  MAX_SAME_SCREEN_STREAK,
+  MAX_VLM_STREAK,
+  getStreakLimit,
+  hashBuffer,
+  inspectVideo,
+  parseList,
+  performAction,
+  snapshot,
+  type VideoState,
+  type VlmTaskMode,
+};
 
 // ───────────── 文件位置与调参 ─────────────
 
-const COURSES_FILE = join(ROOT, 'courses.txt');               // 待刷课程清单（留空时自动扫描“我的课程 → 未完成”）
-export const LAST_ACTION_FILE = join(DATA_DIR, 'last-action.jpg'); // 最近一次 AI 看到的画面
-const SHOTS_DIR = join(DATA_DIR, 'shots');                    // AI 截图环形缓冲（带时间戳，回放排查用）
-const SHOTS_KEEP = 60;                                        // 最多保留的张数
+const COURSES_FILE = join(ROOT, 'courses.txt'); // 待刷课程清单（留空时自动扫描“我的课程 → 未完成”）
 
 const CHECK_INTERVAL = 20_000;        // 视频正常播放时，多久看一眼进度（毫秒）
-export const MAX_VLM_STREAK = 8;      // 普通卡点最多连续问大模型几次
-export const MAX_QUIZ_STREAK = 15;    // 随堂测试（多题/多步骤）最多连续问几次
-export const MAX_NAV_STREAK = 20;     // 切集滚动长目录/展开讲次最多连续问几次
-export const MAX_SAME_SCREEN_STREAK = 4; // 连续多少次截图完全无变化后提前止损
-export const MAX_EXAM_STREAK = 120;   // 自测考试单次作答尝试最多连续问大模型几次（整卷上限，另有同屏止损兜底）
 const MAX_SPEED_TRIES = 4;            // 每个小节最多尝试切几次倍速；切不成就按当前倍速继续放
 const TARGET_RATE = 2.0;              // 合规红线：只用播放器原生的最高 2.0x，绝不尝试突破
-
-export type VlmTaskMode = 'next_section' | 'speed' | 'quiz' | 'rescue' | 'exam' | 'exam_nav';
 
 // ───────────── 给模型的任务说明 ─────────────
 
@@ -78,13 +101,13 @@ function speedPrompt(currentRate: number): string {
 - 这个播放器没有倍速功能，或者看不清 → 返回 wait`;
 }
 
-/** 任务：刚进课程页时判断"视频学习"是否已全部完成（全完成就直接移交考试阶段，避免重播已看完的视频） */
+/** 任务：刚进课程页时判断"视频学习"是否已全部完成（全完成就直接移交后续阶段，避免重播已看完的视频） */
 const ALL_WATCHED_PROMPT = `【当前情况】刚打开这门课的学习页面。需要判断"视频学习"部分是否已经全部完成，避免重复观看。
 【任务】观察课程目录（如果有关闭浮层需要先点一下，只允许这一种点击）：
-- 【先清障】屏幕上有浮层/弹窗挡住目录（如"欢迎回来…点击下方按钮继续学习"引导面板、"学习助手"）→ 先 click 它右上角的关闭按钮（× / 关闭），然后返回 wait（下一轮重新判断）
-- 目录里能看到的"视频"小节全部带绿色对勾 → 返回 course_done
+- 【先清障】屏幕上有浮层/弹窗挡住目录（如"欢迎回来…点击下方按钮继续学习"引导面板、"学习助手"）→ 先 click 它右上角的关闭按钮（× / 关闭）
+- 目录里**全部**讲次都已展开、底部没有未展开的折叠讲次且没有更多隐藏目录项，并且所有"视频"小节全部带绿色对勾 → 返回 course_done
 - 有任何一个视频小节没有绿色对勾 → 返回 wait
-- 目录里有折叠的讲次（标题下面看不到小节，无法确认是否完成）→ 返回 wait
+- 目录里有折叠的讲次（比如标题下面看不到视频小节，或目录下方明显还有内容未滚动到底）→ 返回 wait（宁可保守，绝不误判完成）
 - 页面要求重新登录（登录框、账号密码输入框）→ 返回 login_expired
 【注意】"自测/测试"节点不算视频，它们的完成状态不影响判断；正在播放的视频如果带绿勾也算已完成。`;
 
@@ -122,39 +145,10 @@ export function formatTime(seconds: number): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
-/** 解析"每行一条、# 开头是注释"的清单文本 */
-export function parseList(content: string): string[] {
-  return content
-    .split(/\r?\n/)
-    .map(line => line.trim())
-    .filter(line => line !== '' && !line.startsWith('#'));
-}
-
 /** 读取清单文件；文件不存在就当作空清单 */
 async function readList(file: string): Promise<string[]> {
   const content = await readFile(file, 'utf8').catch(() => '');
   return parseList(content);
-}
-
-/** 计算截图内容的 SHA-256 指纹，用于判断 AI 操作后画面是否发生变化 */
-export function hashBuffer(buffer: Buffer): string {
-  return createHash('sha256').update(buffer).digest('hex');
-}
-
-/** 不同任务阶段对应的连续调用熔断上限 */
-export function getStreakLimit(mode: VlmTaskMode): number {
-  switch (mode) {
-    case 'next_section':
-    case 'exam_nav':
-      return MAX_NAV_STREAK;
-    case 'quiz':
-      return MAX_QUIZ_STREAK;
-    case 'exam':
-      return MAX_EXAM_STREAK;
-    case 'speed':
-    case 'rescue':
-      return MAX_VLM_STREAK;
-  }
 }
 
 /** 判断当前视频小节是否已经播放结束 */
@@ -181,115 +175,7 @@ export function detectSectionChanged(
   return false;
 }
 
-/** <video> 元素的实时状态（inspectVideo 的返回值） */
-export interface VideoState {
-  found: boolean;        // 页面里有没有找到 <video>
-  paused: boolean;
-  ended: boolean;
-  currentTime: number;   // 已播放秒数
-  duration: number;      // 总时长（秒），拿不到时为 0
-  playbackRate: number;  // 当前倍速
-  src: string;           // 当前视频源地址（currentSrc || src），用于精准检测换集
-  /** 视频画面在顶层页面上的位置；换算不出来时没有这个字段 */
-  rect?: { x: number; y: number; width: number; height: number };
-}
-
 // ───────────── 页面操作 ─────────────
-
-/**
- * 0 成本探测：直接读 <video> 元素的属性，不走大模型。
- * 学习页的播放器通常嵌在 iframe 里，所以要遍历 page.frames()。
- *
- * 注意：page.evaluate 的回调里不要写 "const xxx = () => {}" 这种有名字的内部函数——
- * tsx 转译会给它包上 __name(...)，序列化进浏览器后可能报错（login.ts 注入的垫片会兜底，但尽量别依赖它）。
- */
-export async function inspectVideo(page: Page): Promise<VideoState> {
-  for (const frame of page.frames()) {
-    try {
-      const state = await frame.evaluate(() => {
-        const videos = Array.from(document.querySelectorAll('video'));
-        if (videos.length === 0) return null;
-        // 页面里有多个 video 时取画面面积最大的那个（主播放器），避免被隐藏的小 video 干扰
-        let video = videos[0];
-        let largest = 0;
-        for (const v of videos) {
-          const r = v.getBoundingClientRect();
-          const area = r.width * r.height;
-          if (area > largest) {
-            largest = area;
-            video = v;
-          }
-        }
-        video.muted = true; // 双保险：即使启动参数 --mute-audio 没生效，也不会出声
-        const rect = video.getBoundingClientRect();
-        return {
-          paused: video.paused,
-          ended: video.ended,
-          currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
-          duration: Number.isFinite(video.duration) ? video.duration : 0,
-          playbackRate: video.playbackRate,
-          src: video.currentSrc || video.src || '',
-          rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
-        };
-      });
-      if (!state) continue;
-
-      // 上面的 rect 是相对 iframe 内部的坐标。Playwright 的 boundingBox() 返回的是相对"顶层页面视口"的位置
-      // （多层嵌套 iframe 它也已经折算好了），所以只需把当前 iframe 自身的位置加上去，
-      // 就是 page.mouse 使用的"顶层页面坐标"
-      let rect: VideoState['rect'];
-      try {
-        let { x, y } = state.rect;
-        if (frame.parentFrame()) {
-          const box = await (await frame.frameElement())?.boundingBox();
-          if (!box) throw new Error('iframe 位置不可见');
-          x += box.x;
-          y += box.y;
-        }
-        rect = { x, y, width: state.rect.width, height: state.rect.height };
-      } catch {
-        rect = undefined; // 换算不出来就不做"悬停唤出控制条"，不影响主流程
-      }
-
-      const { paused, ended, currentTime, duration, playbackRate, src } = state;
-      return { found: true, paused, ended, currentTime, duration, playbackRate, src, rect };
-    } catch {
-      // 这个 iframe 刚好在跳转 / 销毁，跳过它看下一个
-    }
-  }
-  return { found: false, paused: true, ended: false, currentTime: 0, duration: 0, playbackRate: 1, src: '' };
-}
-
-/**
- * 截取当前视口（JPEG，quality 75），覆盖保存到 data/last-action.jpg，并返回图片内容。
- * 同时在 data/shots/ 留一份带时间戳的副本（环形保留最近 SHOTS_KEEP 张），便于事后回放 AI 每一步看到的画面。
- * 只截视口而不是整页：截图和鼠标坐标用的是同一套 1280x800 坐标系。
- */
-export async function snapshot(page: Page): Promise<Buffer | null> {
-  try {
-    const buffer = await page.screenshot({ type: 'jpeg', quality: 75, timeout: 15_000 });
-    await writeFile(LAST_ACTION_FILE, buffer);
-    const shotFile = join(SHOTS_DIR, `shot-${Date.now()}.jpg`);
-    await mkdir(SHOTS_DIR, { recursive: true }).catch(() => {});
-    await writeFile(shotFile, buffer).catch(() => {});
-    void pruneShots();
-    return buffer;
-  } catch {
-    return null; // 页面已关闭 / 崩溃 / 截图超时
-  }
-}
-
-/** 把 data/shots/ 里最老的截图删掉，只保留最近 SHOTS_KEEP 张 */
-async function pruneShots(): Promise<void> {
-  try {
-    const files = (await readdir(SHOTS_DIR)).filter(f => f.endsWith('.jpg')).sort();
-    for (const file of files.slice(0, Math.max(0, files.length - SHOTS_KEEP))) {
-      await unlink(join(SHOTS_DIR, file)).catch(() => {});
-    }
-  } catch {
-    // 目录不存在 / 删除失败都不影响主流程
-  }
-}
 
 /** 截图前把鼠标挪到播放器画面中央：很多播放器的控制条平时藏着，鼠标悬停才会出现 */
 async function hoverPlayer(page: Page, video: VideoState): Promise<void> {
@@ -299,52 +185,6 @@ async function hoverPlayer(page: Page, video: VideoState): Promise<void> {
   if (x < 0 || x > VIEWPORT.width || y < 0 || y > VIEWPORT.height) return; // 播放器不在可视区内就不动
   await page.mouse.move(x, y, { steps: 3 }).catch(() => {});
   await sleep(500); // 给控制条一点浮现动画的时间
-}
-
-/** 执行模型的动作：随机延迟 → 画红点 → 移动鼠标 → 点击 / 滚轮。pacing 可自定义点击前的延迟区间（毫秒） */
-export async function performAction(
-  page: Page,
-  decision: VlmDecision,
-  pacing: { minMs?: number; maxMs?: number } = {},
-): Promise<void> {
-  if (!decision.point) return; // 理论上不会发生：没有坐标的 click 已经被解析器降级成了 wait
-  const { x, y } = decision.point;
-
-  const minMs = pacing.minMs ?? 1000;
-  const maxMs = pacing.maxMs ?? 2500;
-  // randomInt 要求 min < max，相同时退化为固定延迟
-  await sleep(maxMs > minMs ? randomInt(minMs, maxMs) : minMs); // 点击前随机延迟，别像机器人一样瞬间连点
-  if (!isHeadless()) {
-    // 有头模式下画一个红点（800ms 后自动消失），方便肉眼核对 AI 点得准不准
-    await page
-      .evaluate(({ x, y }) => {
-        const dot = document.createElement('div');
-        Object.assign(dot.style, {
-          position: 'fixed',
-          left: `${x - 7}px`,
-          top: `${y - 7}px`,
-          width: '14px',
-          height: '14px',
-          borderRadius: '50%',
-          background: 'red',
-          border: '2px solid white',
-          zIndex: '2147483647',
-          pointerEvents: 'none', // 红点不能拦截鼠标事件，否则会挡住真正的点击
-        });
-        document.documentElement.appendChild(dot);
-        setTimeout(() => dot.remove(), 800);
-      }, { x, y })
-      .catch(() => {});
-  }
-
-  await page.mouse.move(x, y); // 先把鼠标移过去：需要悬停才显示的播放器控制条会在这时出现
-  await sleep(300);
-  if (decision.action === 'scroll_down') {
-    // 先 move 到目标区域再滚轮：滚的才是指针底下的目录栏，而不是整个页面
-    await page.mouse.wheel(0, 400);
-  } else {
-    await page.mouse.click(x, y);
-  }
 }
 
 // ───────────── 单门课的主循环 ─────────────
@@ -404,22 +244,37 @@ async function runCourse(context: BrowserContext, url: string): Promise<'done' |
       await sleep(2_000);
     }
 
-    // 视频完成度预检（1 次调用）：目录里视频全带绿勾 → 这门课不用重播，直接记完成、移交考试阶段。
-    // 平台把"视频看完但自测没做"的课也列在未完成清单里，没有这个预检就会把已看完的视频从头重播。
+    // 视频完成度预检（最多 2 轮：第 1 轮允许先关闭遮挡目录的浮层，再判断一次）：
+    // 目录里视频确认全带绿勾且无折叠未展开讲次 → 直接记完成，避免重播已看完的视频。
     try {
-      const shot = await snapshot(activePage);
-      if (shot) {
+      for (let precheckRound = 0; precheckRound < 2; precheckRound++) {
+        const shot = await snapshot(activePage);
+        if (!shot) break;
         const decision = await askVlm(shot.toString('base64'), ALL_WATCHED_PROMPT, false);
-        logger.info('video_precheck', `[AI·预检] ${decision.action}：${decision.reason}`, { url });
+        logger.info('video_precheck', `[AI·预检] ${decision.action}：${decision.reason}`, {
+          url,
+          round: precheckRound + 1,
+        });
+        if (decision.action === 'login_expired') {
+          throw new LoginExpiredError();
+        }
         if (decision.action === 'course_done') {
-          // 这期间 Cookie 可能被平台刷新过，写回登录态文件，下一门课加载的就是最新的
-          await context.storageState({ path: AUTH_FILE }).catch(() => {});
+          // 仅同步 Cookie，不调用 storageState() 避免触发临时标签页与 onNewPage 监听
+          await saveAuthCookies(context);
           return 'done';
         }
+        if (decision.action === 'click' && decision.point && precheckRound === 0) {
+          await performAction(activePage, decision);
+          await sleep(1_500);
+          continue;
+        }
+        break;
       }
     } catch (err) {
-      if (err instanceof LoginExpiredError) throw err;
-      // 预检失败（截图/网络问题）不影响主流程：按正常刷课流程继续
+      if (err instanceof LoginExpiredError || err instanceof FatalError || err instanceof ConfigError) {
+        throw err;
+      }
+      // 预检失败（截图/网络抖动）不影响主流程：按正常刷课流程继续
       logger.debug('video_precheck_error', `视频完成度预检失败，按正常流程刷：${(err as Error).message}`);
     }
 
@@ -575,8 +430,8 @@ async function runCourse(context: BrowserContext, url: string): Promise<'done' |
           case 'login_expired':
             throw new LoginExpiredError();
           case 'course_done':
-            // 这期间 Cookie 可能被平台刷新过，写回登录态文件，下一门课加载的就是最新的
-            await context.storageState({ path: AUTH_FILE }).catch(() => {});
+            // 仅同步最新 Cookie 到 auth.json，不调 storageState() 避免闪出临时标签页
+            await saveAuthCookies(context);
             return 'done';
           case 'wait':
             await sleep(5_000);
@@ -725,9 +580,6 @@ async function main(): Promise<void> {
     // 不再只依赖"本次刷完的视频"：exam 模块内部会合并 pending-quiz.txt 存量与
     // 平台"未完成"课程清单（视频看完但自测没做的历史积压课程就在这里面）。
     // candidates 是本流程开头扫好的未完成清单，直接传入复用，省一次重复扫描。
-    // 动态引入 exam.ts：exam.ts 静态依赖本文件的公共工具（performAction / snapshot 等），
-    // 延迟加载避免形成"run → exam → run"的模块循环初始化。
-    const { runExamsAfterCourses } = await import('./exam.ts');
     await runExamsAfterCourses(context, completedForQuiz, config, candidates);
   } catch (err) {
     if (!(err instanceof LoginExpiredError)) throw err;
