@@ -451,6 +451,12 @@ function trackPages(context: BrowserContext, firstPage: Page): {
       }
       return activePage;
     },
+    /** 收掉考试过程中新开的标签页（交卷后残留的考试页/成绩页），回到课程学习页，避免干扰下一个自测 */
+    closeExceptFirst: async () => {
+      const extras = Array.from(openedPages).filter(p => p !== firstPage);
+      for (const p of extras) await p.close().catch(() => {});
+      if (activePage !== firstPage && !firstPage.isClosed()) activePage = firstPage;
+    },
     dispose: async () => {
       context.off('page', onNewPage);
       for (const p of openedPages) await p.close().catch(() => {});
@@ -652,6 +658,8 @@ async function attemptExam(
             answered,
             reason: decision.reason,
           });
+          // 拦截不算"画面无变化"：重置同屏计数，给模型机会按提示词里的勾选数线索去答剩下的题
+          sameScreenStreak = 1;
           await sleep(5_000);
           break;
         }
@@ -705,6 +713,9 @@ export async function runExamForCourse(
     let note = '';
 
     for (let ordinal = 0; ordinal < MAX_TESTS_PER_COURSE; ordinal++) {
+      // 每个自测开始前收掉上一个自测残留的考试/成绩标签页，回到课程目录页再找下一个目标
+      await tracker.closeExceptFirst();
+      await sleep(800);
       let enter = await enterExam(context, tracker, { ordinal, redoHint: false });
 
       if (enter.kind === 'no_exam') {
@@ -777,15 +788,25 @@ export async function runExamForCourse(
         }
       } while (redo);
 
-      // 手动模式双保险：没读到分数就绝不当作"完成"（不写 NA 记录、不推进到下一个自测），
-      // 保持待考状态，下次运行重进后先核对已保存的答案、等人工交卷
-      if (testScore === null && !config.examAutoSubmit) {
+      // 双保险：没读到分数就绝不当作"完成"（不写 NA 记录、不推进到下一个自测）。
+      // 手动模式：正常终态——答案已由平台自动保存，等人工检查交卷；
+      // 自动模式：异常（如交卷被拦截后熔断），保持待考状态，下次运行重进续做
+      if (testScore === null) {
+        if (!config.examAutoSubmit) {
+          return {
+            status: 'manual_stop',
+            scores,
+            testsDone: scores.length,
+            attempts: attemptsTotal,
+            note: `第 ${ordinal + 1} 个自测已答完（答案已由平台自动保存），等待人工检查交卷`,
+          };
+        }
         return {
-          status: 'manual_stop',
+          status: 'blocked',
           scores,
           testsDone: scores.length,
           attempts: attemptsTotal,
-          note: `第 ${ordinal + 1} 个自测已答完（答案已由平台自动保存），等待人工检查交卷`,
+          note: `第 ${ordinal + 1} 个自测未读到分数，保持待考下次重试`,
         };
       }
 
