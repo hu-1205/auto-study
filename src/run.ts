@@ -75,6 +75,15 @@ function speedPrompt(currentRate: number): string {
 - 这个播放器没有倍速功能，或者看不清 → 返回 wait`;
 }
 
+/** 任务：刚进课程页时判断"视频学习"是否已全部完成（全完成就直接移交考试阶段，避免重播已看完的视频） */
+const ALL_WATCHED_PROMPT = `【当前情况】刚打开这门课的学习页面。需要判断"视频学习"部分是否已经全部完成，避免重复观看。
+【任务】只观察课程目录，不要点击任何东西：
+- 目录里能看到的"视频"小节全部带绿色对勾 → 返回 course_done
+- 有任何一个视频小节没有绿色对勾 → 返回 wait
+- 目录里有折叠的讲次（标题下面看不到小节，无法确认是否完成）→ 返回 wait
+- 页面要求重新登录（登录框、账号密码输入框）→ 返回 login_expired
+【注意】"自测/测试"节点不算视频，它们的完成状态不影响判断；正在播放的视频如果带绿勾也算已完成。`;
+
 /** 任务：视频没在播（暂停 / 卡住 / 弹题 / 刚进页面），找出原因并恢复播放 */
 function rescuePrompt(video: VideoState): string {
   let situation: string;
@@ -374,6 +383,25 @@ async function runCourse(context: BrowserContext, url: string): Promise<'done' |
       await sleep(2_000);
     }
 
+    // 视频完成度预检（1 次调用）：目录里视频全带绿勾 → 这门课不用重播，直接记完成、移交考试阶段。
+    // 平台把"视频看完但自测没做"的课也列在未完成清单里，没有这个预检就会把已看完的视频从头重播。
+    try {
+      const shot = await snapshot(activePage);
+      if (shot) {
+        const decision = await askVlm(shot.toString('base64'), ALL_WATCHED_PROMPT, false);
+        logger.info('video_precheck', `[AI·预检] ${decision.action}：${decision.reason}`, { url });
+        if (decision.action === 'course_done') {
+          // 这期间 Cookie 可能被平台刷新过，写回登录态文件，下一门课加载的就是最新的
+          await context.storageState({ path: AUTH_FILE }).catch(() => {});
+          return 'done';
+        }
+      }
+    } catch (err) {
+      if (err instanceof LoginExpiredError) throw err;
+      // 预检失败（截图/网络问题）不影响主流程：按正常刷课流程继续
+      logger.debug('video_precheck_error', `视频完成度预检失败，按正常流程刷：${(err as Error).message}`);
+    }
+
     while (true) {
       // 如果当前监控的标签页被关闭了，尝试回退到本门课打开的剩余标签页
       if (activePage.isClosed()) {
@@ -618,58 +646,58 @@ async function main(): Promise<void> {
 
     const courses = candidates.filter(c => !done.has(c.url));
     if (courses.length === 0) {
-      logger.info('no_courses', '没有需要刷的视频课程：全部课程已完成视频学习，或未发现待看课程。');
-      return;
-    }
-    logger.info('run_start', `待刷课程 ${courses.length} 门（已刷完视频的 ${done.size} 门自动跳过）`, {
-      pending: courses.length,
-      completed: done.size,
-      source: useAutoDiscover ? 'auto_discover' : 'courses.txt',
-      model: config.vlmModel,
-      headless: config.headless,
-    });
-
-    for (const [index, course] of courses.entries()) {
-      const label = course.title ? `${course.title} (${course.url})` : course.url;
-      logger.info('course_start', `===== 第 ${index + 1} / ${courses.length} 门课：${label} =====`, {
-        index: index + 1,
-        total: courses.length,
-        title: course.title,
-        url: course.url,
+      logger.info('no_courses', '没有需要刷的视频课程：全部课程已完成视频学习，或未发现待看课程。接下来检查自测考试。');
+    } else {
+      logger.info('run_start', `待刷课程 ${courses.length} 门（已刷完视频的 ${done.size} 门自动跳过）`, {
+        pending: courses.length,
+        completed: done.size,
+        source: useAutoDiscover ? 'auto_discover' : 'courses.txt',
+        model: config.vlmModel,
+        headless: config.headless,
       });
-      try {
-        // 刷完一门就关掉它的标签页，下一门重新开（见 runCourse），把内存放出来
-        if ((await runCourse(context, course.url)) === 'done') {
-          done.add(course.url);
-          await appendFile(DONE_FILE, `${course.url}\n`);
-          await recordPendingQuiz(course);
-          completedForQuiz.push(course);
-          logger.info('course_done', '这门课视频已全部看完，已记入 data/done.txt 与待自测清单', {
-            title: course.title,
-            url: course.url,
-          });
-        } else {
-          unfinished.push(course);
-        }
-      } catch (err) {
-        if (err instanceof LoginExpiredError || err instanceof FatalError || err instanceof ConfigError) {
-          throw err; // 需要整体停止
-        }
-        logger.warn('course_error', `这门课运行出错：${(err as Error).message}`, {
+
+      for (const [index, course] of courses.entries()) {
+        const label = course.title ? `${course.title} (${course.url})` : course.url;
+        logger.info('course_start', `===== 第 ${index + 1} / ${courses.length} 门课：${label} =====`, {
+          index: index + 1,
+          total: courses.length,
           title: course.title,
           url: course.url,
         });
-        unfinished.push(course);
+        try {
+          // 刷完一门就关掉它的标签页，下一门重新开（见 runCourse），把内存放出来
+          if ((await runCourse(context, course.url)) === 'done') {
+            done.add(course.url);
+            await appendFile(DONE_FILE, `${course.url}\n`);
+            await recordPendingQuiz(course);
+            completedForQuiz.push(course);
+            logger.info('course_done', '这门课视频已全部看完，已记入 data/done.txt 与待自测清单', {
+              title: course.title,
+              url: course.url,
+            });
+          } else {
+            unfinished.push(course);
+          }
+        } catch (err) {
+          if (err instanceof LoginExpiredError || err instanceof FatalError || err instanceof ConfigError) {
+            throw err; // 需要整体停止
+          }
+          logger.warn('course_error', `这门课运行出错：${(err as Error).message}`, {
+            title: course.title,
+            url: course.url,
+          });
+          unfinished.push(course);
+        }
       }
     }
 
-    // ───── 自动考试阶段：本次刷完的课程 + pending-quiz.txt 存量，逐门完成「自测：测试」 ─────
+    // ───── 自动考试阶段（无条件执行）─────
+    // 不再只依赖"本次刷完视频的课程"：exam 模块内部会合并 pending-quiz.txt 存量与
+    // 平台"未完成"课程清单（视频看完但自测没做的历史积压课程就在这里面）。
     // 动态引入 exam.ts：exam.ts 静态依赖本文件的公共工具（performAction / snapshot 等），
     // 延迟加载避免形成"run → exam → run"的模块循环初始化。
-    if (completedForQuiz.length > 0) {
-      const { runExamsAfterCourses } = await import('./exam.ts');
-      await runExamsAfterCourses(context, completedForQuiz, config);
-    }
+    const { runExamsAfterCourses } = await import('./exam.ts');
+    await runExamsAfterCourses(context, completedForQuiz, config);
   } catch (err) {
     if (!(err instanceof LoginExpiredError)) throw err;
     logger.error('login_expired', '登录态已失效，脚本停止运行', { screenshot: LAST_ACTION_FILE });

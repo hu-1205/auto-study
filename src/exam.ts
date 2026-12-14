@@ -31,7 +31,12 @@ import {
 } from './config.ts';
 import { logger } from './logger.ts';
 import { DATA_DIR, launchPersistentContext } from './login.ts';
-import { formatPendingQuizLine, tryClickContinueLearning, type DiscoveredCourse } from './discover.ts';
+import {
+  discoverUnfinishedCourses,
+  formatPendingQuizLine,
+  tryClickContinueLearning,
+  type DiscoveredCourse,
+} from './discover.ts';
 import {
   LAST_ACTION_FILE,
   MAX_EXAM_STREAK,
@@ -648,8 +653,23 @@ export interface ExamRunSummary {
 }
 
 /**
- * 自动考试入口：合并"本次刷完的课程 + pending-quiz.txt 存量"，逐门考试；
- * 完成的写入 exam-done.txt 并从 pending-quiz.txt 移除；login 过期等整体错误向上抛。
+ * 扫描平台"我的课程 → 未完成"清单作为考试候选来源。
+ * 覆盖历史积压：视频已看完但自测没做的课程（平台在自测完成前一直列为"未完成"）就在这里面。
+ * 扫描失败不阻塞考试主流程（告警后仅用本地待考清单）。
+ */
+async function discoverExamCandidates(context: BrowserContext, config: AppConfig): Promise<DiscoveredCourse[]> {
+  try {
+    return await discoverUnfinishedCourses(context, config.centerUrl);
+  } catch (err) {
+    if (err instanceof LoginExpiredError) throw err;
+    logger.warn('exam_discover_failed', `扫描“未完成”课程清单失败，仅使用本地待考清单：${(err as Error).message}`);
+    return [];
+  }
+}
+
+/**
+ * 自动考试入口：合并"本次刷完的课程 + pending-quiz.txt 存量 + 平台未完成课程清单"，
+ * 逐门考试；完成的写入 exam-done.txt 并从 pending-quiz.txt 移除；login 过期等整体错误向上抛。
  */
 export async function runExamsAfterCourses(
   context: BrowserContext,
@@ -658,7 +678,8 @@ export async function runExamsAfterCourses(
 ): Promise<ExamRunSummary[]> {
   const pendingContent = await readFile(PENDING_QUIZ_FILE, 'utf8').catch(() => '');
   const doneContent = await readFile(EXAM_DONE_FILE, 'utf8').catch(() => '');
-  const queue = mergeExamQueue(freshCourses, pendingContent, doneContent);
+  const discovered = await discoverExamCandidates(context, config);
+  const queue = mergeExamQueue([...freshCourses, ...discovered], pendingContent, doneContent);
 
   if (queue.length === 0) {
     logger.info('exam_queue_empty', '没有待完成的自测考试');
@@ -752,14 +773,12 @@ async function runExamCli(): Promise<void> {
     withAuth: true,
   });
   try {
-    const pendingContent = await readFile(PENDING_QUIZ_FILE, 'utf8').catch(() => '');
-    const queue = mergeExamQueue([], pendingContent, await readFile(EXAM_DONE_FILE, 'utf8').catch(() => ''));
-    if (queue.length === 0) {
-      logger.info('exam_cli_empty', 'data/pending-quiz.txt 里没有待考课程');
-      console.log('\ndata/pending-quiz.txt 里没有待考课程。刷完视频的课程会自动进入考试，无需手动运行本命令。');
+    // 队列来源在 runExamsAfterCourses 内部合并：本地待考清单 + 平台"未完成"课程清单 − exam-done
+    const summaries = await runExamsAfterCourses(context, [], config);
+    if (summaries.length === 0) {
+      console.log('\n没有待完成的自测考试（平台“未完成”课程清单与本地待考清单都为空，或都已考完）。');
       return;
     }
-    const summaries = await runExamsAfterCourses(context, [], config);
     console.log(`\n===== 自测考试完成：${summaries.length} 门 =====`);
     for (const { course, outcome } of summaries) {
       const scoreText = formatScores(outcome.scores);
