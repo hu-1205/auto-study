@@ -100,6 +100,9 @@ describe('exam helpers', () => {
     assert.match(auto, /交卷/);
     assert.match(auto, /3\/50/);
     assert.match(auto, /每轮只点一个/);
+    // 清障规则：浮层先关、说明页先点开始考试
+    assert.match(auto, /关闭按钮/);
+    assert.match(auto, /开始考试 \/ 开始测试 \/ 继续学习/);
 
     const manual = buildExamAnswerPrompt(false, null);
     assert.match(manual, /不要点交卷/);
@@ -113,6 +116,10 @@ describe('exam helpers', () => {
     assert.match(prompt, /未找到自测节点/);
     assert.match(prompt, /scroll_down/);
     assert.match(prompt, /exam_done/);
+    // 浮层清障与测试说明页进入规则
+    assert.match(prompt, /先清障/);
+    assert.match(prompt, /关闭按钮/);
+    assert.match(prompt, /开放时间|开始考试/);
   });
 
   it('builds nav prompt with ordinal targeting and redo hint', () => {

@@ -197,9 +197,11 @@ export function buildExamNavPrompt(ordinal = 0, redoHint = false): string {
 - 点击后直接显示成绩页（该自测之前已做过）→ 返回 exam_done，reason 里写明分数`;
   return `【当前情况】这门课的视频已全部看完。课程目录里有多个「自测：测试」节点（每个讲次后面各挂一个），${target}。
 【任务】在课程目录里找到目标「自测：测试」节点并点击进入：
+- 【先清障】屏幕上有浮层/弹窗挡住页面（如"欢迎回来…点击下方按钮继续学习"引导面板、"学习助手"、公告通知）→ 先 click 它右上角的关闭按钮（× / 关闭），把浮层关掉再继续
 - 目录一般在页面右侧。已完成的节点通常带绿色对勾或显示分数，未完成的带时钟/灰色图标
 - click 第一个"还没完成"（没有绿色对勾）的自测节点${redoRule}
 - 如果所有自测节点都已完成（都有绿色对勾/分数）→ 返回 exam_done，reason 写"全部自测已完成"
+- 已进入测试说明页（显示 开放时间/作答时长/通过分数/题目构成 等）或答题页 → 不要再点目录，click 页面上的"开始考试 / 开始测试 / 继续学习"按钮进入做题
 - 目录里找不到自测节点：目录能继续滚动 → 返回 scroll_down（box 框住目录区域）；目录全部看完了仍没有 → 返回 exam_done，reason 写"未找到自测节点"
 - 出现提示弹窗（如"请先完成视频学习""无权参加"等）→ 返回 exam_done，reason 里写明弹窗文案
 - 跳过视频小节和调查问卷，不要点它们
@@ -216,6 +218,9 @@ export function buildExamAnswerPrompt(autoSubmit: boolean, progress: ExamProgres
     : `3. 所有题目都已作答 → 返回 exam_done，reason 写"全部作答完成，等待人工检查交卷"（注意：不要点交卷）`;
   return `【当前情况】你正在"自测：测试"的答题页面上。${progressText}
 【任务】这是医学继续教育课程的随堂自测，由你来作答。观察当前屏幕，只执行一步最该做的操作：
+0. 先清障 / 进入考试：
+   - 有浮层/弹窗挡住页面（"欢迎回来…点击下方按钮继续学习"引导面板、"学习助手"、公告等）→ 先 click 它右上角的关闭按钮（× / 关闭）
+   - 当前还是测试说明页（显示 开放时间/作答时长/通过分数/题目构成 等，还没有题目）→ click "开始考试 / 开始测试 / 继续学习"按钮进入答题
 1. 屏幕上有题目和选项（单选 / 多选 / 判断）：
    - 认真读题，用你的医学知识选出正确答案；不确定也必须选一个最可能的，绝不能空着
    - 正确选项还没被选中（没有高亮/对勾）→ click 该选项（点选项的整行文字区域）
@@ -241,8 +246,9 @@ const EXAM_PACING = { minMs: 2000, maxMs: 5000 };
 /** 答题阶段的同屏止损阈值（与刷课主循环的 MAX_SAME_SCREEN_STREAK 同一取值） */
 const EXAM_SAME_SCREEN_LIMIT = MAX_SAME_SCREEN_STREAK;
 
-/** 页面文本看起来像"答题/成绩"页面（用于判断是否已进入自测） */
-const EXAM_PAGE_HINT_PATTERN = /(交卷|答题卡|下一题|上一题|第\s*\d+\s*题|得分|成绩|单选|多选|判断题|正确答案)/;
+/** 页面文本看起来像"答题/成绩"页面（用于判断是否已进入自测）。含测试说明页（开放时间/键盘检测等）与答题页两类信号 */
+const EXAM_PAGE_HINT_PATTERN =
+  /(交卷|答题卡|下一题|上一题|第\s*\d+\s*题|得分|成绩|单选|多选|判断题|正确答案|开放时间|作答时长|通过分数|题目构成|键盘检测|开始考试|开始测试)/;
 
 /**
  * 0 Token：在课程目录里找未完成的「自测」节点并用真实 DOM 事件点击。
@@ -310,6 +316,50 @@ export async function probeExamProgress(page: Page): Promise<ExamProgress | null
 /** 页面是否已经像答题/成绩页（点击自测入口后的确认信号） */
 async function looksLikeExamPage(page: Page): Promise<boolean> {
   return EXAM_PAGE_HINT_PATTERN.test(await readPageText(page));
+}
+
+/**
+ * DOM 兜底：尝试关闭页面上的浮层/弹窗（欢迎引导、"学习助手"面板等）。
+ * 只点"关闭特征"明显的小控件（class/aria/title 含 close/cancel，或文本为 ×），
+ * 且必须浮在内容上层（高 z-index 或位于弹层类容器里）；找不到返回 false，交给视觉模型按提示词处理。
+ */
+async function dismissFloatingOverlay(page: Page): Promise<boolean> {
+  for (const frame of page.frames()) {
+    try {
+      const clicked = await frame.evaluate(() => {
+        const nodes = Array.from(document.querySelectorAll('button, a, i, span, div, img')).filter(el => {
+          const r = el.getBoundingClientRect();
+          if (r.width < 8 || r.height < 8 || r.width > 60 || r.height > 60) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === 'none' || style.visibility === 'hidden' || style.pointerEvents === 'none') return false;
+          const meta = `${el.className} ${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''}`.toLowerCase();
+          const looksLikeClose =
+            /close|cancel|guanbi/.test(meta) || /^[×✕xX]$/.test((el.textContent || '').trim());
+          if (!looksLikeClose) return false;
+          const z = Number(style.zIndex || 0);
+          const inOverlay = Boolean(
+            el.closest(
+              '[class*="dialog"],[class*="modal"],[class*="popup"],[class*="layer"],[class*="float"],[class*="assistant"],[class*="panel"],[class*="guide"],[class*="tip"]',
+            ),
+          );
+          return z >= 10 || inOverlay;
+        });
+        if (nodes.length === 0) return false;
+        // 点 z-index 最高的（最上层浮层的关闭按钮）
+        nodes.sort((a, b) => {
+          const za = Number(window.getComputedStyle(a).zIndex || 0);
+          const zb = Number(window.getComputedStyle(b).zIndex || 0);
+          return zb - za;
+        });
+        (nodes[0] as HTMLElement).click();
+        return true;
+      });
+      if (clicked) return true;
+    } catch {
+      // frame 跳转中，跳过
+    }
+  }
+  return false;
 }
 
 /** 尽力从成绩页 DOM 里读分数；读不到返回 null */
@@ -397,6 +447,8 @@ async function enterExam(
 
   // VLM 导航循环（exam_nav 模式，不开思考模式——只是找入口，不需要解题）
   let streak = 0;
+  let lastDecisionKey = '';
+  let sameDecisionCount = 0;
   while (streak < getStreakLimit('exam_nav')) {
     const shot = await snapshot(page);
     if (!shot) throw new Error('考试导航时截图失败（页面可能已关闭或崩溃）');
@@ -406,6 +458,24 @@ async function enterExam(
       reason: decision.reason,
       vlmStreak: streak,
     });
+
+    // 重复点击检测：模型连续 3 轮给出完全相同的点击 → 大概率被浮层拦截吞掉了点击，DOM 兜底关一次浮层
+    const decisionKey = `${decision.action}|${decision.point ? `${Math.round(decision.point.x)},${Math.round(decision.point.y)}` : ''}`;
+    if (decisionKey === lastDecisionKey) {
+      sameDecisionCount++;
+    } else {
+      sameDecisionCount = 1;
+      lastDecisionKey = decisionKey;
+    }
+    if (sameDecisionCount >= 3 && decision.action === 'click') {
+      const dismissed = await dismissFloatingOverlay(page);
+      if (dismissed) {
+        logger.info('exam_overlay_dismissed', '连续 3 轮重复相同点击，疑似浮层拦截；已用 DOM 关闭浮层');
+        await sleep(1_500);
+        page = tracker.get();
+        if (await looksLikeExamPage(page)) return { kind: 'entered' };
+      }
+    }
 
     switch (decision.action) {
       case 'login_expired':
@@ -671,15 +741,17 @@ async function discoverExamCandidates(context: BrowserContext, config: AppConfig
 /**
  * 自动考试入口：合并"本次刷完的课程 + pending-quiz.txt 存量 + 平台未完成课程清单"，
  * 逐门考试；完成的写入 exam-done.txt 并从 pending-quiz.txt 移除；login 过期等整体错误向上抛。
+ * @param preDiscovered 调用方已扫描过的"未完成"课程清单（npm start 主流程扫过时传入，避免重复扫描）；不传则现场扫描
  */
 export async function runExamsAfterCourses(
   context: BrowserContext,
   freshCourses: DiscoveredCourse[],
   config: AppConfig,
+  preDiscovered?: DiscoveredCourse[],
 ): Promise<ExamRunSummary[]> {
   const pendingContent = await readFile(PENDING_QUIZ_FILE, 'utf8').catch(() => '');
   const doneContent = await readFile(EXAM_DONE_FILE, 'utf8').catch(() => '');
-  const discovered = await discoverExamCandidates(context, config);
+  const discovered = preDiscovered ?? (await discoverExamCandidates(context, config));
   const merged = mergeExamQueue([...freshCourses, ...discovered], pendingContent, doneContent);
   // SKIP_COURSES 命中的课程连考试一起跳过
   const skippedCourses = merged.filter(c => isCourseSkipped(c, config.skipCourses));

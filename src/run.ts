@@ -78,7 +78,8 @@ function speedPrompt(currentRate: number): string {
 
 /** 任务：刚进课程页时判断"视频学习"是否已全部完成（全完成就直接移交考试阶段，避免重播已看完的视频） */
 const ALL_WATCHED_PROMPT = `【当前情况】刚打开这门课的学习页面。需要判断"视频学习"部分是否已经全部完成，避免重复观看。
-【任务】只观察课程目录，不要点击任何东西：
+【任务】观察课程目录（如果有关闭浮层需要先点一下，只允许这一种点击）：
+- 【先清障】屏幕上有浮层/弹窗挡住目录（如"欢迎回来…点击下方按钮继续学习"引导面板、"学习助手"）→ 先 click 它右上角的关闭按钮（× / 关闭），然后返回 wait（下一轮重新判断）
 - 目录里能看到的"视频"小节全部带绿色对勾 → 返回 course_done
 - 有任何一个视频小节没有绿色对勾 → 返回 wait
 - 目录里有折叠的讲次（标题下面看不到小节，无法确认是否完成）→ 返回 wait
@@ -702,12 +703,13 @@ async function main(): Promise<void> {
     }
 
     // ───── 自动考试阶段（无条件执行）─────
-    // 不再只依赖"本次刷完视频的课程"：exam 模块内部会合并 pending-quiz.txt 存量与
+    // 不再只依赖"本次刷完的视频"：exam 模块内部会合并 pending-quiz.txt 存量与
     // 平台"未完成"课程清单（视频看完但自测没做的历史积压课程就在这里面）。
+    // candidates 是本流程开头扫好的未完成清单，直接传入复用，省一次重复扫描。
     // 动态引入 exam.ts：exam.ts 静态依赖本文件的公共工具（performAction / snapshot 等），
     // 延迟加载避免形成"run → exam → run"的模块循环初始化。
     const { runExamsAfterCourses } = await import('./exam.ts');
-    await runExamsAfterCourses(context, completedForQuiz, config);
+    await runExamsAfterCourses(context, completedForQuiz, config, candidates);
   } catch (err) {
     if (!(err instanceof LoginExpiredError)) throw err;
     logger.error('login_expired', '登录态已失效，脚本停止运行', { screenshot: LAST_ACTION_FILE });
